@@ -2,6 +2,32 @@
 
 本项目版本号形如 `0.x.<git-count>`（各模块同步）。本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织。
 
+## [0.7.0] - 2026-11-29（MCP 2026-07-28 新协议升级）
+
+minor 走到 `0.7`：**缺省协议升级到 MCP `2026-07-28`**——客户端握手改为 modern-first
+（先发 `server/discover`，失败才回退 legacy `initialize`），服务端从新到旧同时支持
+`2026-07-28` / `2025-11-25` / `2025-06-18`。各模块同步 `0.7.<git-count>`。
+
+总览：`designs/mcp-protocol-core-hardening.md`、`designs/mcp-multi-round-trip.md`、
+`designs/mcp-subscriptions.md`、`designs/mcp-cacheable-results.md`、
+`designs/mcp-standard-and-custom-headers.md`、`designs/mcp-upgrade-acceptance.md`；
+任务 `tasks/M-01.md`～`tasks/M-06.md`。
+
+### ✨ 新增
+
+- **core hardening**：modern 信封校验（`_meta` 协议版本、必填头、extensions）、
+  modern ping 移除（连旧 server 才保留）、`server/discover` 必答、server identity
+  （`io.modelcontextprotocol/serverInfo`）。
+- **Multi Round-Trip Requests（MRTR）**：服务端构造器（`input_required` 帮手）+
+  客户端自动续跑。
+- **subscriptions**：`subscriptions/listen` wire helpers、server seam、HTTP SSE listener。
+- **cacheable results**：服务端 cache hints（resource URI > operation > default）+
+  客户端响应缓存。
+- **standard/custom headers**：`MCP-*` 头编码 / schema extraction、工具参数镜像
+  与服务端校验（HTTP 400）。
+
+---
+
 ## [0.6.0] - 未发布（2026-11-18：provider 可插拔 HTTP transport）
 
 minor 走到 `0.6`：新增 provider `:http-transport` 插件边界与可选模块 `clj-http-apache` / `clj-http-netty`。
