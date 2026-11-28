@@ -45,6 +45,10 @@
 
 (set! *warn-on-reflection* true)
 
+;; subscriptions/listen 的长流 seam 用 record，让 web 层可以用 `instance?` 区分
+;; “这条请求不是一次响应，而是一个可流式事件源”。
+(defrecord Subscription [subscription id filter events close-result])
+
 (def supported-versions
   "我们**同时**支持的版本，从新到旧。modern 一个、legacy 两个。
    `server/discover` 与 `-32022` 的 `data.supported` 都报这一份，不能各报各的。"
@@ -53,6 +57,64 @@
 ;;; ============================================================
 ;;; 构造
 ;;; ============================================================
+
+;; cache hint helpers 定义在 capabilities 之后；先声明便于 `server` 装配期校验。
+(declare normalize-cache-hints)
+
+;;; ============================================================
+;;; MRTR：handler 请求补充输入
+;;; ============================================================
+
+(def ^:private mrtr-methods
+  #{(p/method :elicitation-create)
+    (p/method :sampling-create)
+    (p/method :roots-list)})
+
+(defn elicitation-request
+  "`InputRequiredResult.inputRequests` 里的一项：请求客户端做 elicitation。"
+  [params]
+  (when-not (map? params)
+    (throw (ex-info "elicitation params 必须是 map" {:params params})))
+  {"method" (p/method :elicitation-create) "params" params})
+
+(defn sampling-request
+  "`InputRequiredResult.inputRequests` 里的一项：请求客户端做 model sampling。"
+  [params]
+  (when-not (map? params)
+    (throw (ex-info "sampling params 必须是 map" {:params params})))
+  {"method" (p/method :sampling-create) "params" params})
+
+(defn roots-request
+  "`InputRequiredResult.inputRequests` 里的一项：请求客户端列 roots。"
+  [params]
+  (when-not (map? params)
+    (throw (ex-info "roots params 必须是 map" {:params params})))
+  {"method" (p/method :roots-list) "params" params})
+
+(defn input-required
+  "工具 / 资源 / prompt handler 用这个值表示“还差补充输入”。
+
+   `:requests` 的 key 是 server 指定的 string id；`:state` 是调用方提供的 opaque
+   string——本模块**不做签名**，会把重试里的 requestState 当 attacker-controlled。
+   返回的是普通 wire map；dispatcher 靠 `resultType` 识别。"
+  [{:keys [requests state]}]
+  (when-not (or (seq requests) (string? state))
+    (throw (ex-info "input-required 需要 :requests 或 :state" {})))
+  (when (and requests (not (map? requests)))
+    (throw (ex-info ":requests 必须是 map" {:requests requests})))
+  (doseq [[id request] requests]
+    (when-not (string? id)
+      (throw (ex-info "input request 的 id 必须是 string" {:id id})))
+    (when-not (and (map? request)
+                   (contains? mrtr-methods (get request "method"))
+                   (map? (get request "params")))
+      (throw (ex-info "input request 必须是 elicitation / sampling / roots 请求"
+                      {:id id :request request}))))
+  (when (and (some? state) (not (string? state)))
+    (throw (ex-info ":state 必须是 string" {:state state})))
+  (cond-> {"resultType" "input_required"}
+    (seq requests) (assoc "inputRequests" requests)
+    (some? state) (assoc "requestState" state)))
 
 (defn server
   "构造一个 server（**纯值**，没有连接、没有线程）。
@@ -65,6 +127,7 @@
    - `:resources`          `[{:uri :name :description :mimeType :read (fn [uri] contents)}]`
    - `:prompts`            `[{:name :description :arguments :get (fn [args] messages)}]`
    - `:ctx`                传给工具 handler 的第二个参数（缺省 `{}`）
+  - `:subscriptions`       变更源声明：四个 filter key + `:events` 函数；没有就拒绝 listen
    - `:expose-error-messages?` 工具抛异常时，把**异常消息**也回给客户端（缺省 `false`）
 
    ## 为什么异常消息默认不外泄
@@ -73,16 +136,26 @@
    request-id。缺省只回**异常类名**（够模型判断「该不该换个说法重试」），完整消息
    记进 server 日志。本地开发要看细节，把 `:expose-error-messages?` 打开——
    这是一次**显式**的取舍，不是偷偷做的决定。"
-  [{:keys [name version tools resources prompts instructions ctx expose-error-messages?]
+  [{:keys [name version tools resources prompts instructions ctx subscriptions
+           resource-templates cache-hints extensions expose-error-messages?]
     :or {name "clj-agent-mcp" version "0.3"}}]
   {:info {:name name :version version}
    :instructions instructions
+   ;; 扩展是**声明**，不是运行时钩子。keyword id 统一转成 wire 里的字符串 id。
+   :extensions (when extensions
+                 (into {} (map (fn [[id settings]]
+                                 [(if (keyword? id) (subs (str id) 1) (str id))
+                                  (or settings {})]))
+                       extensions))
    :expose-error-messages? (boolean expose-error-messages?)
    :ctx (or ctx {})
+   :subscriptions subscriptions
    :tools (vec tools)
    :resources (vec resources)
+   :resource-templates (vec resource-templates)
    :prompts (vec prompts)
-   :tools-by-name (into {} (map (fn [t] [(clojure.core/name (:name t)) t])) tools)
+   :cache-hints (normalize-cache-hints cache-hints)
+   :tools-by-name (into {} (map (fn [t] [(some-> (:name t) clojure.core/name) t])) tools)
    :resources-by-uri (into {} (map (juxt :uri identity)) resources)
    :prompts-by-name (into {} (map (fn [t] [(clojure.core/name (:name t)) t])) prompts)})
 
@@ -93,7 +166,79 @@
   (cond-> {}
     (seq (:tools s)) (assoc :tools {})
     (seq (:resources s)) (assoc :resources {})
-    (seq (:prompts s)) (assoc :prompts {})))
+    (seq (:prompts s)) (assoc :prompts {})
+    ;; 空设置也必须发 `{}`：声明“我认识这个扩展”和声明设置是两件事
+    (some? (:extensions s)) (assoc :extensions (:extensions s))))
+
+;;; ============================================================
+;;; cache hints
+;;; ============================================================
+
+(def ^:private cache-scopes #{:public :private})
+
+(defn- validate-cache-hint
+  "装配期校验：错误的 TTL / scope 当场抛，而不是等第一条请求静默变成不可缓存。"
+  [hint where]
+  (when-not (map? hint)
+    (throw (ex-info "cache hint 必须是 map" {:where where :hint hint})))
+  (let [ttl (:ttl-ms hint)
+        scope (:cache-scope hint)]
+    (when-not (and (int? ttl) (not (neg? ttl)))
+      (throw (ex-info "cache hint 的 :ttl-ms 必须是非负整数"
+                      {:where where :ttl-ms ttl})))
+    (when-not (contains? cache-scopes scope)
+      (throw (ex-info "cache hint 的 :cache-scope 必须是 :public / :private"
+                      {:where where :cache-scope scope}))))
+  hint)
+
+(defn- normalize-cache-hints
+  [cfg]
+  (when cfg
+    (when-not (map? cfg)
+      (throw (ex-info ":cache-hints 必须是 map" {:cache-hints cfg})))
+    (let [{:keys [default ops resources]} cfg
+          op-key (fn [k]
+                   (if (keyword? k) (p/method k) (str k)))
+          validate (fn [m kind]
+                     (when m
+                       (when-not (map? m)
+                         (throw (ex-info (str ":cache-hints/" kind " 必须是 map")
+                                         {:kind kind :value m})))
+                       (into {}
+                             (map (fn [[k v]]
+                                    [(cond
+                                       (= :ops kind) (op-key k)
+                                       (= :resources kind) (if (string? k)
+                                                             k
+                                                             (throw (ex-info
+                                                                     "resource cache hint key 必须是 URI string"
+                                                                     {:kind kind :key k})))
+                                       :else k)
+                                     (validate-cache-hint v [kind k])]))
+                             m)))]
+      {:default (validate-cache-hint (or default {:ttl-ms 0 :cache-scope :private})
+                                     :default)
+       :ops (or (validate ops :ops) {})
+       :resources (or (validate resources :resources) {})})))
+
+(defn- cache-hint-for
+  "最具体优先：resource URI > operation > default > conservative zero/private。"
+  [s method params]
+  (let [hints (or (:cache-hints s) {:default {:ttl-ms 0 :cache-scope :private}
+                                    :ops {} :resources {}})]
+    (or (when (= method (p/method :resources-read))
+          (get (:resources hints) (get params "uri")))
+        (get (:ops hints) method)
+        (:default hints)
+        {:ttl-ms 0 :cache-scope :private})))
+
+(defn- with-cache-hint
+  "把解析好的 hint 变成 wire 字段。仅 modern 入口调用，legacy 结果永远不加。"
+  [s method params result]
+  (if (p/input-required? result)
+    result
+    (let [{:keys [ttl-ms cache-scope]} (cache-hint-for s method params)]
+      (assoc result "ttlMs" ttl-ms "cacheScope" (name cache-scope)))))
 
 ;;; ============================================================
 ;;; 结果构造
@@ -111,7 +256,9 @@
     (string? v) {"content" (text-content v)}
     (nil? v) {"content" (text-content "")}
     (or (map? v) (sequential? v))
-    {"content" (text-content (p/encode v)) "structuredContent" v}
+    (cond-> {"content" (text-content (p/encode v)) "structuredContent" v}
+      ;; handler 可以带 per-result `_meta`；server identity 的覆盖在 result-response
+      (and (map? v) (contains? v "_meta")) (assoc "_meta" (get v "_meta")))
     :else {"content" (text-content v)}))
 
 (defn- tool-error-result
@@ -146,6 +293,12 @@
     (:description p*) (assoc "description" (:description p*))
     (:arguments p*) (assoc "arguments" (:arguments p*))))
 
+(defn- resource-template->wire
+  [r]
+  (cond-> {"uriTemplate" (:uri-template r) "name" (or (:name r) (:uri-template r))}
+    (:description r) (assoc "description" (:description r))
+    (:mimeType r) (assoc "mimeType" (:mimeType r))))
+
 (defn- discover-result
   "`server/discover`：**服务端 MUST 实现**。客户端靠它一次问清「你支持哪些版本、
    有什么能力」，从而不需要握手。
@@ -159,16 +312,94 @@
            "cacheScope" "private"}
     (:instructions s) (assoc "instructions" (:instructions s))))
 
+(defn- accepted-subscription-filter
+  "请求 filter ∩ server 明确 opt-in 的 filter。server MUST NOT 发未请求的类型。"
+  [s requested]
+  (when-let [cfg (:subscriptions s)]
+    (let [supported (p/normalize-filters
+                     (select-keys cfg
+                                  [:tools-list-changed :prompts-list-changed
+                                   :resources-list-changed :resource-subscriptions]))
+          requested* (p/normalize-filters requested)
+          resource-uris (set (get requested* "resourceSubscriptions"))
+          accepted (cond-> {}
+                     (and (get supported "toolsListChanged")
+                          (get requested* "toolsListChanged"))
+                     (assoc "toolsListChanged" true)
+
+                     (and (get supported "promptsListChanged")
+                          (get requested* "promptsListChanged"))
+                     (assoc "promptsListChanged" true)
+
+                     (and (get supported "resourcesListChanged")
+                          (get requested* "resourcesListChanged"))
+                     (assoc "resourcesListChanged" true)
+
+                     (and (seq (get supported "resourceSubscriptions"))
+                          (seq resource-uris))
+                     (assoc "resourceSubscriptions"
+                            (->> (get supported "resourceSubscriptions")
+                                 (filter resource-uris)
+                                 sort vec)))]
+      (when (seq accepted) accepted))))
+
+(defn subscriptions-listen!
+  "`subscriptions/listen` 的服务端 seam：**不启动线程、不注册全局表**。
+
+   `:subscriptions` 配置支持四个 wire 能力位；`:events` 是
+   `(fn [{:keys [id filter]}])`，返回 finite/infinite sequence 的 wire notification。
+   返回的 record 由 web 层决定怎么流式；`serve-subscription!` 是最小通用 owner。"
+  [s msg]
+  (let [id (get msg "id")
+        accepted (accepted-subscription-filter s (get-in msg ["params" "notifications"]))]
+    (if-not accepted
+      {::error [:invalid-params "subscriptions/listen 没有 server 支持的 filter"]}
+      (let [events (get-in s [:subscriptions :events])]
+        (when-not (fn? events)
+          (throw (ex-info "subscriptions 配置需要 :events 函数" {})))
+        (->Subscription true id accepted
+                        #(map (fn [event] (p/with-subscription-id event id))
+                              (events {:id id :filter accepted}))
+                        (-> (p/result-response id {}
+                                                {:protocol-version (p/protocol-version-of msg)
+                                                 :server-info (:info s)})
+                            (p/with-result-subscription-id id)))))))
+
+(defn serve-subscription!
+  "把 `::subscription` 顺序写到 `write!`：ack → events → graceful close response。
+   返回写出的帧数（测试断言顺序用）。`write!` 返回什么由 owner 决定。"
+  [subscription write!]
+  (when-not (instance? Subscription subscription)
+    (throw (ex-info "serve-subscription! 只接受 server/Subscription" {})))
+  (let [{:keys [id filter events close-result]} subscription
+        frames (into [(p/subscription-acknowledged id filter)]
+                     (map (fn [event] (p/with-subscription-id event id)))
+                     (events))]
+    (run! write! frames)
+    (write! close-result)
+    (inc (count frames))))
+
 (defn- call-tool!
   [s params]
   (let [nm (get params "name")
-        args (or (get params "arguments") {})
+        args (cond-> (or (get params "arguments") {})
+               ;; MRTR retry 的补充输入在 params 顶层；handler 只看 arguments，
+               ;; 所以这里把这两个协议字段投影给应用层
+               (contains? params "inputResponses")
+               (assoc "inputResponses" (get params "inputResponses"))
+
+               (contains? params "requestState")
+               (assoc "requestState" (get params "requestState")))
         tool (get (:tools-by-name s) nm)]
     (if-not tool
       ;; 工具不存在是**协议错误**（客户端叫了个不存在的名字），不是工具失败
       {::error [:invalid-params (str "未知工具: " nm)]}
       (try
-        (tool-result ((:handler tool) args (:ctx s)))
+        (let [v ((:handler tool) args (:ctx s))]
+          ;; MRTR 结果必须作为 Result 返回，不能被 tool-result 塞进 structuredContent
+          (if (p/input-required? v)
+            v
+            (tool-result v)))
         (catch Throwable t
           ;; 完整消息**只进日志**；回给客户端的默认只有类名（见 `server` 的 docstring）
           (log/warn "MCP server 工具抛异常:" nm (.getMessage t))
@@ -184,9 +415,12 @@
     (if-not r
       ;; 规范：资源不存在用 `-32602`（老版本的 `-32002` 已作废，不再发）
       {::error [:invalid-params (str "未知资源: " uri)]}
-      {"contents" [(cond-> {"uri" uri}
-                     (:mimeType r) (assoc "mimeType" (:mimeType r))
-                     true (assoc "text" (str ((:read r) uri))))]})))
+      (let [v ((:read r) uri)]
+        (if (p/input-required? v)
+          v
+          {"contents" [(cond-> {"uri" uri}
+                         (:mimeType r) (assoc "mimeType" (:mimeType r))
+                         true (assoc "text" (str v)))]})))))
 
 (defn- get-prompt!
   [s params]
@@ -194,8 +428,12 @@
         pr (get (:prompts-by-name s) nm)]
     (if-not pr
       {::error [:invalid-params (str "未知提示词: " nm)]}
-      (cond-> {"messages" ((:get pr) (or (get params "arguments") {}))}
-        (:description pr) (assoc "description" (:description pr))))))
+      (let [v ((:get pr) (or (get params "arguments") {}))]
+        (cond
+          (p/input-required? v) v
+          (:description pr) (cond-> {"messages" v}
+                              (:description pr) (assoc "description" (:description pr)))
+          :else {"messages" v})))))
 
 (defn- dispatch
   "方法 → 结果 map，或 `{::error [code message]}`。**不关心时代**——时代只影响
@@ -203,10 +441,11 @@
   [s method params]
   (condp = method
     "server/discover"  (discover-result s)
-    "ping"             {}
     "tools/list"       {"tools" (mapv tool->wire (:tools s))}
     "tools/call"       (call-tool! s params)
     "resources/list"   {"resources" (mapv resource->wire (:resources s))}
+    "resources/templates/list" {"resourceTemplates" (mapv resource-template->wire
+                                                          (:resource-templates s))}
     "resources/read"   (read-resource! s params)
     "prompts/list"     {"prompts" (mapv prompt->wire (:prompts s))}
     "prompts/get"      (get-prompt! s params)
@@ -216,21 +455,130 @@
 ;;; 信封校验
 ;;; ============================================================
 
+(defn- param-header-error
+  [id header message]
+  (p/error-response id :header-mismatch
+                    (str "Header mismatch: " message)
+                    {:mismatch {:header header}}))
+
+(defn- check-param-headers
+  "`tools/call` 的 body/header 一致性。headers getter 的键必须是小写 HTTP 名。"
+  [s msg headers]
+  (let [id (get msg "id")
+        tool-name (get-in msg ["params" "name"])
+        args (get-in msg ["params" "arguments"])
+        tool (get (:tools-by-name s) tool-name)
+        schema (or (:parameters tool) (:input_schema tool)
+                   {"type" "object" "properties" {}})
+        {:keys [reason declarations]} (p/header-declarations-result schema)]
+    (when (seq declarations)
+      (let [declared (into #{}
+                           (map #(str "mcp-param-" (str/lower-case (:header-name %))))
+                           declarations)]
+        (or
+         (some (fn [[header value]]
+                 (when (and (str/starts-with? header "mcp-param-")
+                            (not (contains? declared header)))
+                   (let [suffix (subs header (count "mcp-param-"))]
+                     (param-header-error id (str "Mcp-Param-" suffix)
+                                         (str header " 没有对应的 x-mcp-header 声明")))))
+               headers)
+         (some (fn [{:keys [path header-name type]}]
+                 (let [header (str "Mcp-Param-" header-name)
+                       key (str/lower-case header)
+                       value (get headers key)
+                       decoded (when value (p/decode-header-value value))
+                       raw (reduce (fn [node k]
+                                     (if (map? node) (get node k) ::absent))
+                                   (or args {}) path)]
+                   (cond
+                     (or (= raw ::absent) (nil? raw))
+                     nil
+
+                     (map? raw)
+                     (param-header-error id header
+                                         (str header " 对应的参数不能是对象"))
+
+                     (sequential? raw)
+                     (param-header-error id header
+                                         (str header " 对应的参数不能是数组"))
+
+                     (and (= "integer" type)
+                          (or (not (integer? raw))
+                              (not (<= (- 1 (bit-shift-left 1 53)) raw
+                                       (- (bit-shift-left 1 53) 1)))))
+                     (when value
+                       (param-header-error
+                        id header
+                        (str header " 对应的参数值没有 HTTP 镜像形态")))
+
+                     (nil? value)
+                     (param-header-error
+                      id header
+                      (str "请求体带 " (pr-str raw) "，但缺少 " header))
+
+                     (nil? decoded)
+                     (param-header-error
+                      id header
+                      (str header " 是非法的 Base64 sentinel 值"))
+
+                     :else
+                     (let [matches?
+                           (if (= "integer" type)
+                             (and (re-matches #"-?\d+(\.\d+)?" decoded)
+                                  (= (bigdec decoded) (bigdec raw)))
+                             (= decoded (str raw)))]
+                       (when (not matches?)
+                         (param-header-error
+                          id header
+                          (str header " 解码值 " decoded
+                               " 与请求体 " (pr-str raw) " 不一致")))))))
+               declarations)
+         (some (fn [[header value]]
+                 (when (str/starts-with? header "mcp-param-")
+                   (let [trimmed (str/trim value)
+                         unsafe? (or (not= value trimmed)
+                                     (some (fn [c] (or (< c 0x20) (> c 0x7e)))
+                                           (map int value)))]
+                     (when unsafe?
+                       (param-header-error id header
+                                           (str header " 含 HTTP 不安全字符"))))))
+               headers)
+         (when (and reason (not= reason "duplicate"))
+           (log/warn "MCP tools/call 的 x-mcp-header schema 非法:" tool-name reason)
+           nil))))))
+
 (defn check-headers
   "HTTP 层用：头与信封是否一致。一致返回 nil，不一致返回一条 `-32020` 错误响应。
+
+   给出 MCP server map 的三参 arity 还会校验 SEP-2243 的 `Mcp-Param-*`；
+   保留两参 arity 是老 web 层的兼容入口。先做标准头，再做参数镜像头。
 
    **只有传输层看得见头**，所以这条校验不能藏在 `handle-message` 里；但规则属于
    协议，所以也不能让每个 web 层各写一遍。折中就是这个函数：web 层拿到请求后
    先过一遍它，再把 body 交给 `handle-message`。
 
-   `headers` 是**小写键**的 map（HTTP 头大小写不敏感，Ring 也给小写）。"
-  [msg headers]
+   `headers` 是**小写键**的 map（HTTP 头大小写不敏感，Ring 也给小写）。
+
+   modern **请求**缺必填头也算 `-32020`：无状态协议不能靠 body 半猜半撞。
+   `Mcp-Name` 只在方法真的有路由目标时必填；通知没有 POST 语义，豁免缺失检查。"
+  ([msg headers] (check-headers nil msg headers))
+  ([s msg headers]
   (let [id (get msg "id")
         h (fn [k] (get headers k))
         pv (p/protocol-version-of msg)
         method (get msg "method")
         rname (p/routing-name msg)
         mismatch (cond
+                   (and (p/modern? pv) (some? id) (str/blank? (h "mcp-protocol-version")))
+                   "缺少 MCP-Protocol-Version 头"
+
+                   (and (p/modern? pv) (some? id) (str/blank? (h "mcp-method")))
+                   "缺少 Mcp-Method 头"
+
+                   (and (p/modern? pv) (some? id) rname (str/blank? (h "mcp-name")))
+                   (str "缺少 Mcp-Name 头（目标: " rname "）")
+
                    (and pv (h "mcp-protocol-version") (not= pv (h "mcp-protocol-version")))
                    (str "MCP-Protocol-Version 头 (" (h "mcp-protocol-version")
                         ") 与信封里的版本 (" pv ") 不一致")
@@ -240,12 +588,17 @@
 
                    (and rname (h "mcp-name") (not= rname (h "mcp-name")))
                    (str "Mcp-Name 头 (" (h "mcp-name") ") 与目标 (" rname ") 不一致"))]
-    (when mismatch
-      (p/error-response id :header-mismatch mismatch))))
+    (if mismatch
+      (p/error-response id :header-mismatch mismatch)
+      (when (and s (= (get msg "method") (p/method :tools-call)))
+        (check-param-headers s msg headers))))))
 
 (defn- modern-request?
-  "带 modern `_meta` 的请求。"
-  [msg] (some? (p/protocol-version-of msg)))
+  "带 modern `_meta` 形状的请求。
+
+   只要 `_meta` 存在就进入校验——否则缺 `protocolVersion` 会被错当 legacy，
+   而 malformed modern envelope 必须回 `-32602`。完全没有 `_meta` 才是 legacy。"
+  [msg] (map? (get-in msg ["params" "_meta"])))
 
 (defn- validate-modern
   "modern 侧的必填校验。过了返回 nil，没过返回一条错误响应。"
@@ -255,13 +608,21 @@
         pv (get m p/meta-protocol-version)
         caps (get m p/meta-client-caps)]
     (cond
-      (not (contains? m p/meta-client-caps))
+      (or (not (map? m)) (not (contains? m p/meta-client-caps)))
       (p/error-response id :invalid-params
                         (str "缺少必填的 _meta/" p/meta-client-caps))
 
       (not (map? caps))
       (p/error-response id :invalid-params
                         (str "_meta/" p/meta-client-caps " 必须是对象"))
+
+      (not (string? pv))
+      (p/error-response id :invalid-params
+                        (str "_meta/" p/meta-protocol-version " 必须是非空字符串"))
+
+      (str/blank? pv)
+      (p/error-response id :invalid-params
+                        (str "_meta/" p/meta-protocol-version " 必须是非空字符串"))
 
       (not (some #{pv} supported-versions))
       (p/unsupported-version-error id pv supported-versions))))
@@ -305,12 +666,19 @@
 
       (modern-request? msg)
       (or (validate-modern msg)
-          (let [pv (p/protocol-version-of msg)
-                r (dispatch s method params)]
-            (if-let [[code message] (::error r)]
-              (p/error-response id code message)
-              (p/result-response id r {:protocol-version pv
-                                       :server-info (:info s)}))))
+          (if (= method (p/method :subscriptions-listen))
+            ;; subscriptions/listen 不产普通 JSON response；返回 seam 给传输 owner。
+            (let [r (subscriptions-listen! s msg)]
+              (if-let [[code message] (::error r)]
+                (p/error-response id code message)
+                r))
+            (let [pv (p/protocol-version-of msg)
+                  r (dispatch s method params)]
+              (if-let [[code message] (::error r)]
+                (p/error-response id code message)
+                (p/result-response id (with-cache-hint s method params r)
+                                       {:protocol-version pv
+                                         :server-info (:info s)})))))
 
       :else
       ;; 没有 `_meta` 也不是 initialize：按 legacy 请求服务（我们本来就无状态）

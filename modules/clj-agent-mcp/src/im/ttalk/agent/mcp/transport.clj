@@ -52,12 +52,13 @@
 (set! *warn-on-reflection* true)
 
 (defprotocol Transport
-  (send! [t msg] "发一条消息。请求返回响应 map；通知返回 nil。")
+  (send! [t msg] [t msg opts] "发送；opts 可带 per-request :headers。")
   (close! [t] "释放资源。"))
 
 (extend-protocol Transport
   clojure.lang.IFn
-  (send! [f msg] (f msg))
+  (send! ([f msg] (f msg))
+         ([f msg _] (f msg)))
   (close! [_] nil))
 
 ;;; ============================================================
@@ -103,13 +104,29 @@
 
 (defrecord HttpTransport [^HttpClient http url headers timeout-ms session]
   Transport
-  (send! [_ msg]
+  (send! [this msg] (send! this msg nil))
+  (send! [this msg {:keys [headers tool-schema]}]
     (let [pv (p/protocol-version-of msg)
           method (get msg "method")
           rname (p/routing-name msg)
+          ;; client 记住的是 raw tool definition；直接覆盖时也允许传 schema 本身。
+          header-schema (or (get tool-schema "inputSchema") tool-schema)
+          param-headers (when header-schema
+                          (p/header-params header-schema
+                                           (get-in msg ["params" "arguments"])))
+          per-request (into {}
+                            (remove (fn [[k _]]
+                                      (contains? #{"authorization" "content-type"
+                                                  "mcp-protocol-version" "mcp-method"
+                                                  "mcp-name" "mcp-session-id"}
+                                                  (str/lower-case (str k)))))
+                            headers)
           hs (cond-> (merge {"Content-Type" "application/json"
                              "Accept" "application/json, text/event-stream"}
-                            headers)
+                            (:headers this)
+                            headers
+                            per-request
+                            param-headers)
                ;; 三个必填头。**都从信封反读**，不另记一份；调用方的同名头不得盖掉它们
                pv (http/assoc-header "MCP-Protocol-Version" (str pv))
                method (http/assoc-header "Mcp-Method" (str method))
@@ -135,6 +152,59 @@
         (str/includes? ctype "text/event-stream") (parse-sse body)
         :else (p/parse body))))
   (close! [_] nil))
+
+(defn consume-sse-lines!
+  "把已经到达的 SSE 行喂进 WHATWG 分帧核，每条完整 `data` 解析 JSON 后调 `on-message`。
+   这是 listener 的纯逻辑一半；测试可以直接喂行，不用起 socket。"
+  [lines on-message]
+  (let [parser (sse/parser)]
+    (run! (fn [line]
+            (sse/feed! parser (.getBytes (str line "\n") "UTF-8"))
+            (loop []
+              (when-let [event (sse/take-event! parser)]
+                (when-let [msg (try (json/parse-string (:data event))
+                                    (catch Exception _ nil))]
+                  (on-message msg))
+                (recur))))
+          lines)))
+
+(defn stream-listen!
+  "POST `subscriptions/listen` 并增量读取 SSE。
+
+   返回 `{:future :cancel}`：future 在流结束时完成；`:on-response` 可用于检查
+   HTTP status / Content-Type。每条 JSON 都回调；graceful close response 也会回调，
+   server 关流后 future 正常完成。"
+  [{:keys [http url headers timeout-ms] :as tp}
+   {:keys [request on-message on-response first-byte-ms idle-ms]}]
+  (when-not (instance? HttpTransport tp)
+    (throw (ex-info "stream-listen! 需要 HTTP transport" {:transport tp})))
+  (when-not (fn? on-message)
+    (throw (ex-info "stream-listen! 需要 :on-message" {})))
+  (let [pv (p/protocol-version-of request)
+        method (get request "method")
+        rname (p/routing-name request)
+        hs (cond-> (merge headers {"Content-Type" "application/json"
+                                   "Accept" "text/event-stream"})
+             pv (http/assoc-header "MCP-Protocol-Version" (str pv))
+             method (http/assoc-header "Mcp-Method" (str method))
+             rname (http/assoc-header "Mcp-Name" (str rname)))
+        parser (sse/parser)
+        callback (fn [msg]
+                   (on-message msg))]
+    (http/stream-lines
+     {:method :post :url url :headers hs :body (p/encode request)
+      :client http
+      :first-byte-ms first-byte-ms :idle-ms idle-ms
+      :on-response (fn [status hds]
+                     (when on-response (on-response status hds)))
+      :on-line (fn [line]
+                 (sse/feed! parser (str line "\n"))
+                 (loop []
+                   (when-let [event (sse/take-event! parser)]
+                     (when-let [msg (try (json/parse-string (:data event))
+                                         (catch Exception _ nil))]
+                       (callback msg))
+                     (recur))))})))
 
 (defn http-transport
   "Streamable HTTP 传输（传输层是 `im.ttalk.http`）。
@@ -185,7 +255,8 @@
 (defrecord StdioTransport [^Process proc ^BufferedWriter in pending on-notification
                            timeout-ms stop? ^ExecutorService pool]
   Transport
-  (send! [_ msg]
+  (send! [this msg] (send! this msg nil))
+  (send! [_ msg _]
     (let [id (get msg "id")
           pr (when (some? id) (promise))]
       (when pr (swap! pending assoc id pr))

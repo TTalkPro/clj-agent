@@ -16,6 +16,13 @@
                :tools [{:name "echo" :description "回声"
                         :parameters {"type" "object" "properties" {"text" {"type" "string"}} "required" ["text"]}
                         :handler (fn [args _] (str "echo:" (get args "text")))}
+                       {:name "regional"
+                        :description "按区域查"
+                        :parameters
+                        {"type" "object"
+                         "properties"
+                         {"region" {"type" "string" "x-mcp-header" "Region"}}}
+                        :handler (fn [_ _] "ok")}
                        {:name "boom" :description "总是失败" :parameters {"type" "object" "properties" {}}
                         :handler (fn [_ _] (throw (ex-info "炸了" {})))}]}))
 
@@ -41,12 +48,21 @@
       (let [r (h (req :post :body (rpc 1 "tools/list" {}) :headers (mcp-headers "tools/list")))]
         (is (= 200 (:status r)))
         (is (str/starts-with? (get-in r [:headers "Content-Type"]) "application/json"))
-        (is (= ["echo" "boom"] (mapv #(get % "name") (get-in (json-of r) ["result" "tools"]))))))
+        (is (= ["echo" "regional" "boom"]
+               (mapv #(get % "name") (get-in (json-of r) ["result" "tools"]))))))
     (testing "tools/call"
       (let [r (h (req :post :body (rpc 2 "tools/call" {"name" "echo" "arguments" {"text" "hi"}})
                       :headers (mcp-headers "tools/call" "echo")))]
         (is (= 200 (:status r)))
         (is (= "echo:hi" (get-in (json-of r) ["result" "content" 0 "text"])))))
+    (testing "声明的参数必须带 HTTP 镜像头"
+      (let [r (h (req :post :body (rpc 3 "tools/call"
+                                    {"name" "regional" "arguments" {"region" "us"}})
+                      :headers (mcp-headers "tools/call" "regional")))]
+        (is (= 400 (:status r)))
+        (is (= -32020 (get-in (json-of r) ["error" "code"])))
+        (is (= "Mcp-Param-Region" (get-in (json-of r)
+                                          ["error" "data" "mismatch" "header"])))))
     (testing "通知 ⇒ 202 空体"
       (let [r (h (req :post :body {"jsonrpc" "2.0" "method" "notifications/cancelled" "params" {}}))]
         (is (= 202 (:status r)))
@@ -99,7 +115,7 @@
         (mc/connect! c)
         (is (= :modern (mc/era c)))
         (is (= "test" (get (mc/server-info c) "name")))
-        (is (= #{"echo" "boom"} (set (map #(get % "name") (mc/list-tools c)))))
+        (is (= #{"echo" "regional" "boom"} (set (map #(get % "name") (mc/list-tools c)))))
         (is (= "echo:hey" (get-in (mc/call-tool c "echo" {"text" "hey"}) ["content" 0 "text"])))
         (is (true? (get (mc/call-tool c "boom" {}) "isError")) "工具失败是结果，不是协议错误"))
       (finally (jetty/stop! s)))))

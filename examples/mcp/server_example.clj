@@ -18,8 +18,9 @@
    接线一共三步，缺一不可：
 
    1. **先过 `server/check-headers`**——`MCP-Protocol-Version` / `Mcp-Method` /
-      `Mcp-Name` 三个头要与信封一致，不一致回 `-32020`。规则属于协议，但只有
-      web 层看得见头，所以模块把它做成函数交出来；
+      `Mcp-Name` 三个头要与信封一致；modern `tools/call` 的 `Mcp-Param-*`
+      还要与 `x-mcp-header` 声明一致。不一致回 `-32020`，这里转 HTTP 400。
+      规则属于协议，但只有 web 层看得见头，所以模块把三参函数交出来；
    2. 再交给 `handle-message`；
    3. **通知返回 nil → 回 202 空体**，不要回一个空 JSON——协议禁止给通知回响应。"
   (:require [im.ttalk.agent.mcp.protocol :as p]
@@ -46,12 +47,24 @@
    :parameters {"type" "object" "properties" {}}
    :handler (fn [_ _] {:total 128 :online 97 :unit "辆"})})
 
+(def region-tool
+  "声明 `x-mcp-header` 的工具。HTTP client 会把 body 里的 region 同时放进
+   `Mcp-Param-Region`，server 在进入 handler 前校验两处一致。"
+  {:name "region_status"
+   :description "查一个区域的运行状态"
+   :parameters {"type" "object"
+                "properties"
+                {"region" {"type" "string" "x-mcp-header" "Region"}}
+                "required" ["region"]}
+   :handler (fn [args _ctx] (str (get args "region") ":ok"))})
+
 (defn make-server []
   (srv/server
    {:name "clj-agent-demo"
     :version "0.3"
     :instructions "这台 server 提供天气查询与车队统计。"
-    :tools [weather-tool stats-tool]
+    :cache-hints {:default {:ttl-ms 60000 :cache-scope :private}}
+    :tools [weather-tool stats-tool region-tool]
     :resources [{:uri "mem://readme"
                  :name "readme"
                  :mimeType "text/plain"
@@ -94,16 +107,17 @@
       {:status 405 :headers cors :body "MCP Streamable HTTP 只收 POST"}
 
       :else
-      (let [msg (p/parse (slurp body))]
+      (let [msg (p/parse (slurp body))
+            mismatch (srv/check-headers s msg headers)]
         (cond
           (nil? msg)
           {:status 400 :headers (merge cors {"Content-Type" "application/json"})
            :body (p/encode (p/error-response nil :parse-error "不是合法的 JSON"))}
 
-          ;; 1. 头与信封一致吗（只有这一层看得见头）
-          (srv/check-headers msg headers)
+          ;; 1. 头与信封一致吗？参数镜像头还要和 x-mcp-header 一致吗？
+          mismatch
           {:status 400 :headers (merge cors {"Content-Type" "application/json"})
-           :body (p/encode (srv/check-headers msg headers))}
+           :body (p/encode mismatch)}
 
           :else
           (if-let [resp (srv/handle-message s msg)]

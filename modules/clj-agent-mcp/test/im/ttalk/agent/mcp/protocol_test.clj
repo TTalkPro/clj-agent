@@ -95,3 +95,90 @@
   (testing "方法名拼错要**当场**抛，而不是运行期收一个看起来像「server 不支持」的 -32601"
     (is (thrown? clojure.lang.ExceptionInfo (p/method :tools-lst)))
     (is (= "tools/call" (p/method :tools-call)))))
+
+(deftest subscription-helpers-test
+  (testing "keyword filter → exact wire key；boolean 只保留 true；URI 去重排序"
+    (is (= {"toolsListChanged" true
+            "promptsListChanged" true
+            "resourcesListChanged" true
+            "resourceSubscriptions" ["file:///a" "file:///b"]}
+           (p/normalize-filters
+            {:tools-list-changed true
+             :prompts-list-changed true
+             :resources-list-changed true
+             :resource-subscriptions ["file:///b" "" "file:///a" "file:///a"]
+             :unknown true})))
+    (is (= {"resourcesListChanged" true}
+           (p/normalize-filters {:tools-list-changed false :resources-list-changed true}))))
+
+  (testing "ack 是无 id notification，id 放 params._meta"
+    (let [ack (p/subscription-acknowledged 7 {"toolsListChanged" true})]
+      (is (nil? (get ack "id")))
+      (is (= "notifications/subscriptions/acknowledged" (get ack "method")))
+      (is (= {"toolsListChanged" true} (get-in ack ["params" "notifications"])))
+      (is (= 7 (p/subscription-id-of ack)))))
+
+  (testing "graceful close 是 response，id 放 result._meta"
+    (let [resp (p/with-result-subscription-id
+                 (p/result-response 7 {} {:protocol-version p/version-2026-07}) 7)]
+      (is (= 7 (get resp "id")))
+      (is (= 7 (get-in resp ["result" "_meta" p/meta-subscription-id])))
+      (is (= "complete" (get-in resp ["result" "resultType"]))))))
+
+(def ^:private header-schema
+  {"type" "object"
+   "properties"
+   {"region" {"type" "string" "x-mcp-header" "Region"}
+    "limit" {"type" "integer" "x-mcp-header" "Limit"}
+    "dry-run" {"type" "boolean" "x-mcp-header" "DryRun"}
+    "outer" {"type" "object"
+             "properties"
+             {"locale" {"type" "string" "x-mcp-header" "Locale"}}}}})
+
+(deftest mcp-param-header-encoding-test
+  (testing "plain ASCII / boolean / integer / UTF-8 / padding / sentinel collision"
+    (is (= "us-west1" (p/header-value "us-west1")))
+    (is (= "true" (p/header-value true)))
+    (is (= "42" (p/header-value 42)))
+    (is (= "=?base64?SGVsbG8sIOS4lueVjA==?=" (p/header-value "Hello, 世界")))
+    (is (= "=?base64?IHBhZGRlZCA=?=" (p/header-value " padded ")))
+    (is (= "=?base64?PT9iYXNlNjQ/bGl0ZXJhbD89?="
+           (p/header-value "=?base64?literal?="))))
+
+  (testing "decode reverses the strict sentinel; malformed sentinels are nil"
+    (is (= "Hello, 世界"
+           (p/decode-header-value "=?base64?SGVsbG8sIOS4lueVjA==?=")))
+    (is (= "plain" (p/decode-header-value "plain")))
+    (is (nil? (p/decode-header-value "=?base64?%%%?=")))
+    (is (nil? (p/decode-header-value "=?base64?SGVsbG8sIOS4lueVjA?="))))
+
+  (testing "header-params follows exact properties paths and omits absent/unsafe values"
+    (is (= {"Mcp-Param-Region" "us-west1"
+            "Mcp-Param-Limit" "42"
+            "Mcp-Param-DryRun" "true"
+            "Mcp-Param-Locale" "zh-CN"}
+           (p/header-params header-schema
+                            {"region" "us-west1" "limit" 42 "dry-run" true
+                             "outer" {"locale" "zh-CN"}})))
+    (is (empty? (p/header-params header-schema {"region" nil})))
+    (is (empty? (p/header-params {"properties" {"n" {"type" "integer"
+                                                     "x-mcp-header" "N"}}}
+                                 {"n" 9007199254740992})))
+    (is (thrown? clojure.lang.ExceptionInfo (p/header-value {:nested true}))))
+
+  (testing "invalid schema is rejected; number retains declarations for server validation"
+    (is (false? (p/valid-header-schema?
+                 {"properties" {"a" {"type" "string" "x-mcp-header" "has space"}}})))
+    (is (false? (p/valid-header-schema?
+                 {"properties" {"a" {"type" "object" "x-mcp-header" "Data"}}})))
+    (is (false? (p/valid-header-schema?
+                 {"properties" {"a" {"items" {"type" "string"
+                                              "x-mcp-header" "Item"}}}})))
+    (is (false? (p/valid-header-schema?
+                 {"properties"
+                  {"a" {"type" "string" "x-mcp-header" "A"}
+                   "b" {"type" "string" "x-mcp-header" "a"}}})))
+    (let [r (p/header-declarations-result
+             {"properties" {"n" {"type" "number" "x-mcp-header" "N"}}})]
+      (is (false? (:valid r)))
+      (is (= [{:path ["n"] :header-name "N" :type "number"}] (:declarations r))))))

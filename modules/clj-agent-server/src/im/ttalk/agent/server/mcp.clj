@@ -74,7 +74,7 @@
           (rpc-response 400 cors (p/error-response nil :invalid-request "要一条 JSON-RPC 消息（对象）；批量请求已从协议删除"))
 
           :else
-          (if-let [mismatch (srv/check-headers msg (:headers req))]
+          (if-let [mismatch (srv/check-headers server msg (:headers req))]
             (rpc-response 400 cors mismatch)
             (let [resp (try (srv/handle-message server msg)
                             (catch Throwable _

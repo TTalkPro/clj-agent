@@ -6,6 +6,7 @@
   (:require [clojure.test :refer [deftest is testing]]
             [im.ttalk.agent.mcp.client :as mc]
             [im.ttalk.agent.mcp.protocol :as p]
+            [im.ttalk.agent.mcp.server :as srv]
             [im.ttalk.agent.mcp.transport :as t]))
 
 (defn- recording-transport
@@ -33,6 +34,12 @@
    "serverInfo" {"name" "old-demo" "version" "1"}})
 
 (defn- methods-of [log] (mapv #(get % "method") @log))
+
+(defrecord CapturingTransport [respond opts]
+  t/Transport
+  (send! [this msg] (t/send! this msg nil))
+  (send! [_ msg o] (swap! opts assoc :opts o) (respond msg))
+  (close! [_] nil))
 
 ;;; ============================================================
 ;;; modern
@@ -77,6 +84,47 @@
     (mc/connect! c)
     (mc/connect! c)
     (is (= 1 @calls) "连过了就不再探测——时代是 server 的属性，判一次就够")))
+
+(deftest modern-ping-is-blocked-locally-test
+  (let [[tp log] (recording-transport
+                  (fn [msg] (ok (get msg "id") (discover-ok [p/version-2026-07]))))
+        c (mc/client {:transport tp})]
+    (mc/connect! c)
+    (is (thrown? clojure.lang.ExceptionInfo (mc/ping c)))
+    (is (= ["server/discover"] (methods-of log)) "没有把 ping 发出去")))
+
+(deftest invalid-header-tools-are-filtered-and-valid-tools-are-remembered-test
+  (let [valid {"name" "search"
+               "inputSchema"
+               {"type" "object"
+                "properties" {"region" {"type" "string"
+                                        "x-mcp-header" "Region"}}}}
+        invalid {"name" "broken"
+                 "inputSchema"
+                 {"type" "object"
+                  "properties" {"region" {"type" "number"
+                                          "x-mcp-header" "Region"}}}}
+        opts (atom nil)
+        tp (->CapturingTransport
+            (fn [msg]
+                      (ok (get msg "id")
+                          (cond
+                            (= "server/discover" (get msg "method"))
+                            (discover-ok [p/version-2026-07])
+
+                            (= "tools/list" (get msg "method"))
+                            {"tools" [valid invalid]}
+
+                            :else {"content" [{"type" "text" "text" "done"}]})))
+            opts)
+        c (mc/client {:transport tp})]
+    (mc/connect! c)
+    (testing "invalid x-mcp-header schema 被剔除，但 list 不失败"
+      (is (= ["search"] (mapv #(get % "name") (mc/list-tools c)))))
+    (testing "call-tool 用 remembered raw schema 请求 per-request headers"
+      (is (= {"search" valid} @(:tools c)))
+      (mc/call-tool c "search" {"region" "us-west1"})
+      (is (identical? valid (get-in @opts [:opts :tool-schema]))))))
 
 ;;; ============================================================
 ;;; 回退到 legacy
@@ -248,3 +296,141 @@
           c (mc/client {:transport tp})]
       (mc/call-tool c "get_weather" {"city" "北京"})
       (is (= "get_weather" (p/routing-name (last @log)))))))
+
+(defn- subscription-test-server []
+  (srv/server {:tools [{"name" "x"
+                        :description "x"
+                        :parameters {"type" "object" "properties" {}}
+                        :handler (fn [_ _] "x")}]
+               :subscriptions {:tools-list-changed true
+                               :events (fn [_]
+                                         [{"method" "notifications/tools/list_changed"}])}}))
+
+(deftest subscriptions-listen-loopback-test
+  (testing "loopback listener 按 ack → event → graceful close 收帧"
+    (let [s (subscription-test-server)
+          frames (atom [])
+          closed (promise)
+          c (mc/client {:transport (fn [msg] (srv/handle-message s msg))})
+          h (mc/listen! c {:tools-list-changed true}
+                        {:on-message #(swap! frames conj %)
+                         :on-close #(deliver closed %)
+                         :timeout-ms 1000})
+          final @(:future (:stream h))]
+      (is (pos-int? (:id h)))
+      (is (= {"toolsListChanged" true} (:accepted h)))
+      (is (= ["notifications/subscriptions/acknowledged"
+              "notifications/tools/list_changed"]
+             (mapv #(get % "method") (take 2 @frames))))
+      (is (every? #(= (:id h) (p/subscription-id-of %)) (take 2 @frames)))
+      (is (map? @closed))
+      (is (= (:id h) (get-in @closed ["_meta" p/meta-subscription-id])))
+      (is (map? final))))
+
+  (testing "loopback 收到普通 response（没有订阅 seam）时抛错"
+    (let [s (srv/server {})
+          c (mc/client {:transport (fn [msg] (srv/handle-message s msg))})]
+      (is (thrown? clojure.lang.ExceptionInfo
+                   (mc/listen! c {:tools-list-changed true} {:timeout-ms 1000}))))))
+
+(defn- cached-discover [ttl scope]
+  (assoc (discover-ok [p/version-2026-07])
+         "ttlMs" ttl "cacheScope" scope))
+
+(defn- cache-server-transport
+  "共享 transport 计数器，让“命中不 I/O”可以直接看 methods 数。"
+  [scope]
+  (let [calls (atom 0)]
+    [(fn [msg]
+       (swap! calls inc)
+       (ok (get msg "id")
+           (case (get msg "method")
+             "server/discover" (cached-discover 60000 "private")
+             "tools/list" {"tools" [{"name" "tool" "description" "x"
+                                     "inputSchema" {"type" "object" "properties" {}}}]
+                            "ttlMs" 60000
+                            "cacheScope" scope}
+             {})))
+     calls]))
+
+(deftest client-response-cache-test
+  (testing "fresh 命中不触发 transport；refresh 强制网络"
+    (let [[tp calls] (cache-server-transport "public")
+          c (mc/client {:transport tp})]
+      (is (= ["tool"] (mapv #(get % "name") (mc/list-tools c))))
+      (is (= ["tool"] (mapv #(get % "name") (mc/list-tools c))))
+      (is (= 2 @calls) "一次 discovery + 一次 list；第二次 list 命中")
+      (is (= ["tool"] (mapv #(get % "name") (mc/list-tools c {:cache-mode :refresh}))))
+      (is (= 3 @calls) "refresh 后 list 再发一次")))
+
+  (testing "bypass 不读也不写"
+    (let [[tp calls] (cache-server-transport "public")
+          c (mc/client {:transport tp})]
+      (mc/list-tools c {:cache-mode :bypass})
+      (mc/list-tools c {:cache-mode :bypass})
+      (mc/list-tools c)
+      (is (= 4 @calls) "两次 bypass 都发网络，第三次 use 也 miss")))
+
+  (testing "private cache 按 partition 隔离；显式同 partition 可共享"
+    (let [[tp calls] (cache-server-transport "private")
+          cache (atom {})
+          c-1 (mc/client {:transport tp :response-cache-store cache})
+          c-2 (mc/client {:transport tp :response-cache-store cache})]
+      (mc/list-tools c-1 {:cache-partition "shared"})
+      (mc/list-tools c-2 {:cache-partition "shared"})
+      (mc/list-tools c-2)
+      (is (= 4 @calls) "两个 client 各自 discovery；shared partition 命中；默认 partition miss")))
+
+  (testing "public cache 按 server identity 共享"
+    (let [[tp calls] (cache-server-transport "public")
+          cache (atom {})
+          c-1 (mc/client {:transport tp :response-cache-store cache})
+          c-2 (mc/client {:transport tp :response-cache-store cache})]
+      (mc/list-tools c-1)
+      (mc/list-tools c-2)
+      (is (= 3 @calls) "两个 discovery 加一次 list；第二个 client 命中 public entry")))
+
+  (testing "invalidation helpers 精确移除缓存"
+    (let [[tp calls] (cache-server-transport "public")
+          c (mc/client {:transport tp})]
+      (mc/list-tools c)
+      (is (= 2 @calls) "discovery + list miss")
+      (mc/list-tools c)
+      (is (= 2 @calls) "第二次 list fresh 命中")
+      (mc/invalidate-list! c :tools-list)
+      (mc/list-tools c)
+      (is (= 3 @calls) "精确失效后重新拉 list")
+      (mc/invalidate-cache! c)
+      (mc/list-tools c)
+      (is (= 4 @calls) "清空后再拉 list"))))
+
+(deftest mrtr-retry-is-never-cached-test
+  (let [calls (atom 0)
+        s (srv/server
+           {:resources
+            [{:uri "mem://once"
+              :name "once"
+              :read (fn [_]
+                      (swap! calls inc)
+                      (if (= 1 @calls)
+                        (srv/input-required
+                         {:requests {"approval"
+                                     (srv/elicitation-request {"message" "继续?"})}})
+                        "done"))}]
+            :cache-hints {:resources {"mem://once"
+                                      {:ttl-ms 60000 :cache-scope :private}}}})
+        c (mc/client {:transport (fn [msg] (srv/handle-message s msg))
+                      :input-required {:auto-fulfill true
+                                       :handler (fn [_] {"action" "accept"})}})]
+    (testing "第一次 request 是 interim，handler retry 后才拿到 result"
+      (let [r (mc/read-resource c "mem://once")]
+        (is (= "done" (get-in r ["contents" 0 "text"])))
+        (is (= 2 @calls))
+        (is (empty? @(:cache c))
+            "interim 和 retry params 都不能进入 result cache")))
+    (testing "retry 后的 final result 独立调用才允许正常缓存"
+      (let [r (mc/read-resource c "mem://once")]
+        (is (= "done" (get-in r ["contents" 0 "text"])))
+        (is (= 3 @calls))
+        (mc/read-resource c "mem://once")
+        (is (= 3 @calls) "这次 fresh 命中，不触发 handler/transport")))))

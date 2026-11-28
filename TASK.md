@@ -4,6 +4,31 @@
 
 ---
 
+# 【当前轮】MCP 2026-07-28 新能力升级（2026-11-28）
+
+> 起因：对照 MCP `2026-07-28` 规范与 TypeScript SDK `main`，把本轮可落地的 core hardening、
+> MRTR、subscriptions、cacheable results、standard/custom headers 一次立项。
+> 设计：[designs/mcp-protocol-core-hardening.md](designs/mcp-protocol-core-hardening.md)、
+> [designs/mcp-multi-round-trip.md](designs/mcp-multi-round-trip.md)、
+> [designs/mcp-subscriptions.md](designs/mcp-subscriptions.md)、
+> [designs/mcp-cacheable-results.md](designs/mcp-cacheable-results.md)、
+> [designs/mcp-standard-and-custom-headers.md](designs/mcp-standard-and-custom-headers.md)、
+> [designs/mcp-upgrade-acceptance.md](designs/mcp-upgrade-acceptance.md)。
+> 状态：**✅ 6 项全部完成**（2026-11-28；只编码，未提交）。编号前缀 `M`。
+> 门禁已通过：`clojure -M:test`（clj-agent-mcp）+ `bb check` + optional MCP live run。
+> 状态：⬜ 未开始 · 🟡 进行中 · ✅ 完成。
+
+| 任务 | 内容 | 状态 |
+|---|---|---|
+| [M-01](tasks/M-01.md) | core hardening：信封校验、modern ping、必填头、extensions、server identity | ✅ |
+| [M-02](tasks/M-02.md) | Multi Round-Trip Requests 的服务端构造器与客户端自动完成 | ✅ |
+| [M-03](tasks/M-03.md) | subscriptions/listen wire helpers、server seam、HTTP SSE listener | ✅ |
+| [M-04](tasks/M-04.md) | cacheable results：server hints + client response cache | ✅ |
+| [M-05](tasks/M-05.md) | standard/custom headers：编码、schema extraction、参数镜像与校验 | ✅ |
+| [M-06](tasks/M-06.md) | README、示例与最终验收门禁 | ✅ |
+
+---
+
 # 【当前轮】Provider 可插拔 HTTP transport（2026-11-18）
 
 > 设计：[designs/provider-http-transport.md](designs/provider-http-transport.md)。

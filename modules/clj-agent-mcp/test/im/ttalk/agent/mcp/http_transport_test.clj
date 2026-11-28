@@ -64,3 +64,54 @@
   (let [c (java.net.http.HttpClient/newHttpClient)]
     (is (identical? c (:http (t/http-transport {:url "http://x/" :client c})))))
   (is (.isPresent (.proxy ^java.net.http.HttpClient (:http (t/http-transport {:url "http://x/" :proxy "http://127.0.0.1:9"}))))))
+
+(deftest mcp-param-headers-come-from-tool-schema-test
+  (let [seen (atom nil)
+        req (assoc req "params" {"name" "search"
+                                 "arguments" {"region" "us-west1"
+                                              "limit" 42
+                                              "greeting" "Hello, 世界"
+                                              "nested" {"flag" true}}})
+        schema {"type" "object"
+                "properties"
+                {"region" {"type" "string" "x-mcp-header" "Region"}
+                 "limit" {"type" "integer" "x-mcp-header" "Limit"}
+                 "greeting" {"type" "string" "x-mcp-header" "Greeting"}
+                 "nested" {"type" "object"
+                           "properties"
+                           {"flag" {"type" "boolean" "x-mcp-header" "Flag"}}}}}]
+    (with-server* (fn [ex]
+                    (reset! seen (into {}
+                                       (map (fn [[k v]] [(.toLowerCase ^String k) (first v)]))
+                                       (.getRequestHeaders ex)))
+                    (respond! ex 200 {"Content-Type" "application/json"}
+                              "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}"))
+      (fn [url]
+        (let [tr (t/http-transport {:url url})]
+          (is (= {} (get (t/send! tr req {:tool-schema schema}) "result")))
+          (is (= "us-west1" (get @seen "mcp-param-region")))
+          (is (= "42" (get @seen "mcp-param-limit")))
+          (is (= "=?base64?SGVsbG8sIOS4lueVjA==?=" (get @seen "mcp-param-greeting")))
+          (is (= "true" (get @seen "mcp-param-flag"))))
+        (let [tr (t/http-transport {:url url})
+              raw-tool {"name" "search" "inputSchema" schema}]
+          (reset! seen nil)
+          (t/send! tr req {:tool-schema raw-tool})
+          (is (= "us-west1" (get @seen "mcp-param-region"))
+              "client 记住的 raw tool definition 也能提取镜像头"))
+        (let [tr (t/http-transport {:url url})]
+          (t/send! tr req)
+          (is (nil? (get @seen "mcp-param-region")) "没有 schema 不镜像"))))))
+
+(deftest consume-sse-lines-incrementally-test
+  (let [msgs (atom [])]
+    (t/consume-sse-lines!
+     ["event: message"
+      "data: {\"jsonrpc\":\"2.0\","
+      "data: \"method\":\"a\"}"
+      ""
+      "data: {\"jsonrpc\":\"2.0\",\"method\":\"b\"}"
+      ""]
+     #(swap! msgs conj %))
+    (is (= [{"jsonrpc" "2.0" "method" "a"}
+            {"jsonrpc" "2.0" "method" "b"}] @msgs))))

@@ -25,7 +25,8 @@
    不一致 server 回 `-32020 HeaderMismatch`。所以「往信封里写版本」和「往头里写
    版本」必须是同一个值的两次投影，不能各写各的——`transport` 那侧因此从信封里
    反读版本（`protocol-version-of`），而不是自己记一份。"
-  (:require [cheshire.core :as json]))
+  (:require [cheshire.core :as json]
+            [clojure.string :as str]))
 
 (set! *warn-on-reflection* true)
 
@@ -84,6 +85,7 @@
    :completion-complete "completion/complete"
    :elicitation-create  "elicitation/create"
    :subscriptions-listen "subscriptions/listen"
+   :subscriptions-acknowledged "notifications/subscriptions/acknowledged"
    ;; 以下三个 2026-07-28 起 deprecated（SEP-2577），只为连老 server 保留
    :logging-set-level   "logging/setLevel"
    :roots-list          "roots/list"
@@ -121,6 +123,65 @@
 (def ui-extension-id
   "MCP Apps 扩展在 `capabilities.extensions` 里的标识。"
   "io.modelcontextprotocol/ui")
+
+;;; ============================================================
+;;; subscriptions
+;;; ============================================================
+
+(def subscription-filters
+  "**wire key**；keyword 只在这里转成协议名，其他地方不要再拼。"
+  {:tools-list-changed "toolsListChanged"
+   :prompts-list-changed "promptsListChanged"
+   :resources-list-changed "resourcesListChanged"
+   :resource-subscriptions "resourceSubscriptions"})
+
+(defn normalize-filters
+  "client/server 共用的 filter 规范化：keyword key → exact wire key；
+   boolean 只保留 true；resource URI 丢弃空值、去重排序。
+   返回 `nil` 表示什么都没订阅。"
+  [filters]
+  (when (map? filters)
+    (let [m (into {}
+                  (map (fn [[k v]]
+                         (let [wire (get subscription-filters k k)]
+                           [wire (if (= wire "resourceSubscriptions")
+                                   (->> (cond (sequential? v) v (some? v) [v] :else [])
+                                        (filter (fn [uri] (and (string? uri) (seq (str/trim uri)))))
+                                        distinct sort vec)
+                                   (true? v))])))
+                  filters)
+          accepted (cond-> {}
+                     (true? (get m "toolsListChanged")) (assoc "toolsListChanged" true)
+                     (true? (get m "promptsListChanged")) (assoc "promptsListChanged" true)
+                     (true? (get m "resourcesListChanged")) (assoc "resourcesListChanged" true)
+                     (seq (get m "resourceSubscriptions"))
+                     (assoc "resourceSubscriptions" (get m "resourceSubscriptions")))]
+      (when (seq accepted) accepted))))
+
+(defn subscription-id-of
+  "从消息 / result 的 `_meta` 里读 subscription id。"
+  [msg]
+  (get-in msg ["params" "_meta" meta-subscription-id]))
+
+(defn with-subscription-id
+  "把 subscription id 写进消息 `_meta`；已有同名值不改（server 不得换 id）。"
+  [msg id]
+  (cond-> msg
+    (not= id (get-in msg ["params" "_meta" meta-subscription-id]))
+    (assoc-in ["params" "_meta" meta-subscription-id] id)))
+
+(defn subscription-acknowledged
+  "长流的**第一条**消息。`accepted` 必须是 normalized wire filter。"
+  [id accepted]
+  (-> {"jsonrpc" "2.0"
+       "method" (get method-names :subscriptions-acknowledged)
+       "params" {"notifications" (or accepted {})}}
+      (with-subscription-id id)))
+
+(defn with-result-subscription-id
+  "graceful close 是 response：subscription id 放在 result._meta。"
+  [resp id]
+  (assoc-in resp ["result" "_meta" meta-subscription-id] id))
 
 ;;; ============================================================
 ;;; 错误码
@@ -181,6 +242,207 @@
   ([name version] {:name name :version version}))
 
 ;;; ============================================================
+;;; standard/custom headers
+;;; ============================================================
+
+(def ^:private base64-sentinel-prefix "=?base64?")
+(def ^:private base64-sentinel-suffix "?=")
+(def ^:private token-re
+  "RFC 9110 token：`1*tchar`。HTTP header 名不能有空格、控制字符和分隔符。"
+  #"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+(def ^:private canonical-base64-re
+  "RFC 4648 §4：canonical Base64，必须补齐 padding。"
+  #"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?")
+
+(defn header-value
+  "把参数镜像值变成 HTTP field value。
+
+   string / integer / boolean 是协议允许的值；string 先判断是否安全 plain ASCII，
+   不安全就发 UTF-8 Base64 sentinel。nil 表示省略 header；其他类型（包括 number）
+   当场抛，避免悄悄发出一个不符合 schema 的值。"
+  [v]
+  (cond
+    (nil? v) nil
+    (boolean? v) (if v "true" "false")
+    (integer? v) (str v)
+    (string? v)
+    (let [unsafe-char? (loop [i 0]
+                         (when (< i (count v))
+                           (let [c (.codePointAt ^String v i)]
+                             (if (or (= c 0x09) (<= 0x20 c 0x7e))
+                               (recur (+ i (if (> c 0xffff) 2 1)))
+                               true))))
+          unsafe? (or (str/blank? v)
+                      (and (str/starts-with? v base64-sentinel-prefix)
+                           (str/ends-with? v base64-sentinel-suffix))
+                      (not= v (str/trim v))
+                      unsafe-char?)]
+      (if unsafe?
+        (str base64-sentinel-prefix
+             (.encodeToString (java.util.Base64/getEncoder)
+                              (.getBytes ^String v "UTF-8"))
+             base64-sentinel-suffix)
+        v))
+    :else (throw (ex-info "header 镜像只支持 string / integer / boolean"
+                          {:value v}))))
+
+(defn decode-header-value
+  "严格解码 `Mcp-Param-*`。只在完整的 canonical Base64 sentinel 上解码 UTF-8；
+   恶意/坏 sentinel 返回 nil，普通 ASCII 原样返回。"
+  [^String v]
+  (if (and (str/starts-with? v base64-sentinel-prefix)
+           (str/ends-with? v base64-sentinel-suffix)
+           (< (+ (count base64-sentinel-prefix) (count base64-sentinel-suffix))
+              (count v)))
+    (let [b64 (subs v (count base64-sentinel-prefix)
+                    (- (count v) (count base64-sentinel-suffix)))]
+      (when (and (seq b64) (re-matches canonical-base64-re b64))
+        (try (String. (.decode (java.util.Base64/getDecoder) b64) "UTF-8")
+             (catch Exception _ nil))))
+    v))
+
+(def ^:private safe-integer-min (- 1 (bit-shift-left 1 53)))
+(def ^:private safe-integer-max (- (bit-shift-left 1 53) 1))
+
+(defn- safe-integer?
+  "SEP-2243 的 integer 以 IEEE754 double 表示，范围是 ±(2^53-1)。"
+  [v] (and (integer? v) (<= safe-integer-min v safe-integer-max)))
+
+(def ^:private non-reachable-schema-keys
+  "这些分支里的 annotation 不在 `properties` 静态可达链上；扫到就是 invalid tool。"
+  ["items" "prefixItems" "contains" "additionalProperties" "unevaluatedProperties"
+   "unevaluatedItems" "propertyNames" "patternProperties" "dependentSchemas"
+   "oneOf" "anyOf" "allOf" "not" "if" "then" "else" "$defs" "definitions"])
+
+(def ^:private permitted-header-types
+  "2026 明确不允许 number；object/array/null/缺 type 也不允许。"
+  #{"string" "integer" "boolean"})
+
+(def ^:private object-valued-schema-keys
+  "这几个 key 的值是 name -> schema；其余单 schema key 直接把 map 当一个 branch。"
+  #{"patternProperties" "dependentSchemas" "$defs" "definitions"})
+
+(defn- visit-header-schema
+  "递归扫描一个 schema 节点；返回第一个违反约束的 reason，否则 nil。
+
+   `number` 是唯一例外：它已经 invalid，但仍会保留 declaration，让 server
+   能在返回错误前完成 header/body 一致性检查。"
+  [node path reachable seen declarations number-fault]
+  (when (map? node)
+    (if-let [fault
+             (when (contains? node "x-mcp-header")
+               (cond
+                 (or (not reachable) (empty? path))
+                 (str (if (empty? path) "<root>" (str/join "." path))
+                      ": x-mcp-header is only permitted on statically reachable properties")
+
+                 (not (string? (get node "x-mcp-header")))
+                 (str (str/join "." path) ": x-mcp-header MUST be a non-empty string")
+
+                 (not (re-matches token-re (get node "x-mcp-header")))
+                 (str (str/join "." path) ": x-mcp-header is not a valid RFC 9110 token")
+
+                 (not (contains? permitted-header-types (get node "type")))
+                 (let [fault (str (str/join "." path)
+                                  ": x-mcp-header is only permitted on string, integer or boolean")]
+                   (if (= "number" (get node "type"))
+                     (do (vswap! number-fault (fn [old] (or old fault)))
+                         (swap! declarations conj
+                                {:path (vec path)
+                                 :header-name (get node "x-mcp-header")
+                                 :type "number"})
+                         nil)
+                     fault))
+
+                 :else
+                 (let [header-name (get node "x-mcp-header")
+                       lower (str/lower-case header-name)]
+                   (if (contains? @seen lower)
+                     (str "duplicate x-mcp-header: " header-name)
+                     (do
+                       (swap! seen assoc lower header-name)
+                       (swap! declarations conj
+                              {:path (vec path)
+                               :header-name header-name
+                               :type (get node "type")})
+                       nil)))))]
+      fault
+      (or
+       (some (fn [[k child]]
+               (visit-header-schema child (conj path k) reachable
+                                    seen declarations number-fault))
+             (get node "properties"))
+       (some (fn [k]
+               (let [v (get node k)
+                     branches (cond
+                                (sequential? v) v
+                                (and (map? v) (contains? object-valued-schema-keys k))
+                                (vals v)
+                                :else [v])]
+                 (some #(visit-header-schema %
+                                             (conj path (str "<" k ">"))
+                                             false seen declarations number-fault)
+                       branches)))
+             non-reachable-schema-keys)))))
+
+(defn- header-declarations*
+  "扫描 schema；返回 valid/invalid 两个固定形状，调用方不必猜 nil 是空声明还是坏 schema。"
+  [schema]
+  (let [seen (atom {})
+        declarations (atom [])
+        number-fault (volatile! nil)
+        fault (visit-header-schema schema [] true seen declarations number-fault)]
+    (cond
+      (or fault @number-fault)
+      {:valid false
+       :reason (or fault @number-fault)
+       ;; number-only fault 的 declaration 已收集，server 仍可继续做 header 校验。
+       :declarations (when (or (nil? fault) @number-fault) @declarations)}
+
+      :else
+      {:valid true :declarations @declarations})))
+
+(defn header-declarations-result
+  "完整扫描结果。`{:valid false :declarations [...]}` 表示 schema 无效，但
+   declaration 仍可用于 server 侧 header 校验（目前仅 `number` 例外）。"
+  [schema] (header-declarations* schema))
+
+(defn header-declarations
+  "有效 schema 的声明列表；invalid schema 返回 nil（调用方 warn 后剔除该 tool）。"
+  [schema]
+  (let [r (header-declarations* schema)]
+    (when (:valid r) (:declarations r))))
+
+(defn valid-header-schema?
+  "工具 inputSchema 是否符合 SEP-2243 的 annotation 约束。"
+  [schema] (some? (header-declarations schema)))
+
+(defn- value-at-path
+  [args path]
+  (reduce (fn [node k]
+            (if (map? node) (get node k) ::absent))
+          (or args {})
+          path))
+
+(defn header-params
+  "按 schema 从 arguments 提取 `Mcp-Param-*` headers。
+
+   只接受静态 `properties` 链上的 primitive；nil / 缺省 / 非 primitive 值省略。
+   invalid schema 返回 nil，而不是发出半个 header。"
+  [schema args]
+  (when-let [declarations (header-declarations schema)]
+    (into {}
+          (keep (fn [{:keys [path header-name]}]
+                  (let [raw (value-at-path args path)]
+                    (when (and (not= ::absent raw)
+                               (or (string? raw)
+                                   (and (integer? raw) (safe-integer? raw))
+                                   (boolean? raw)))
+                      [(str "Mcp-Param-" header-name)
+                       (header-value raw)]))))
+          declarations)))
+
+;;; ============================================================
 ;;; 信封
 ;;; ============================================================
 
@@ -238,11 +500,19 @@
   ([id result {:keys [protocol-version server-info result-type]}]
    {"jsonrpc" "2.0"
     "id" id
-    "result" (cond-> (or result {})
-               (and protocol-version (modern? protocol-version))
-               (assoc "resultType" (or result-type "complete"))
-               server-info
-               (update "_meta" #(assoc (or % {}) meta-server-info server-info)))}))
+    "result" (let [base (or result {})]
+               (if (and protocol-version (modern? protocol-version))
+                 (let [meta (assoc (or (get base "_meta") {})
+                                   ;; handler 放进 result._meta 的同名值优先；
+                                   ;; resultType 由信封强制，handler 不能关掉
+                                   meta-server-info (or (get-in base ["_meta" meta-server-info])
+                                                        server-info))]
+                   (-> base
+                       (assoc "_meta" meta)
+                       ;; handler 自己给出的 input_required 不能被信封改回 complete
+                       (assoc "resultType" (or result-type (get base "resultType")
+                                               "complete"))))
+                 base))}))
 
 (defn error-response
   "服务端：错误响应。`code` 可以是关键字（查 `error-codes`）或整数。"

@@ -84,6 +84,15 @@
       (is (= ["2026-07-28" "2025-11-25" "2025-06-18"] (get-in e ["data" "supported"])))
       (is (= "1999-01-01" (get-in e ["data" "requested"])))))
 
+  (testing "版本形态错误是 malformed envelope → -32602，而不是 -32022"
+    (doseq [v [nil 1 "" "  "]]
+      (let [msg {"jsonrpc" "2.0" "id" 1 "method" "tools/list"
+                 "params" {"_meta" {p/meta-protocol-version v
+                                    p/meta-client-caps {}}}}
+            e (error-of (srv/handle-message (test-server) msg))]
+        (is (= -32602 (get e "code")) (pr-str v))
+        (is (re-find #"protocolVersion" (get e "message"))))))
+
   (testing "modern 的成功响应带 resultType 与 _meta.serverInfo"
     (let [r (result-of (srv/handle-message (test-server) (modern-req "tools/list")))]
       (is (= "complete" (get r "resultType")))
@@ -102,8 +111,186 @@
       (is (= -32020 (get-in (srv/check-headers msg {"mcp-name" "other_tool"})
                             ["error" "code"])))))
 
-  (testing "头缺省不算不一致——只有**同时存在且不同**才是 -32020"
-    (is (nil? (srv/check-headers (modern-req "tools/list") {})))))
+  (testing "modern 请求缺必填头就是 -32020；Mcp-Name 只在有路由目标时必填"
+    (let [e (srv/check-headers (modern-req "tools/list") {})]
+      (is (= -32020 (get-in e ["error" "code"])))
+      (is (re-find #"Protocol-Version" (get-in e ["error" "message"]))))
+    (is (some? (srv/check-headers (modern-req "tools/call" {"name" "x"})
+                                  {"mcp-protocol-version" p/version-2026-07
+                                   "mcp-method" "tools/call"})))
+    (testing "通知豁免缺失检查"
+      (is (nil? (srv/check-headers (p/notification "notifications/initialized"
+                                                   nil
+                                                   {:protocol-version p/version-2026-07})
+                                   {}))))))
+
+(def ^:private header-tool
+  {:name "header_search"
+   :parameters
+   {"type" "object"
+    "properties"
+    {"region" {"type" "string" "x-mcp-header" "Region"}
+     "limit" {"type" "integer" "x-mcp-header" "Limit"}}}
+   :handler (fn [_ _] "ok")})
+
+(def ^:private header-server (srv/server {:tools [header-tool]}))
+
+(defn- header-call
+  [args]
+  (modern-req "tools/call" {"name" "header_search" "arguments" args}))
+
+(defn- header-standard
+  [] {"mcp-protocol-version" p/version-2026-07
+      "mcp-method" "tools/call"
+      "mcp-name" "header_search"})
+
+(deftest mcp-param-header-validation-test
+  (testing "matching plain / Base64 / numeric headers are accepted"
+    (is (nil? (srv/check-headers header-server
+                                 (header-call {"region" "us-west1" "limit" 42})
+                                 (assoc (header-standard)
+                                        "mcp-param-region" "us-west1"
+                                        "mcp-param-limit" "42.0")))
+        "integer SHOULD be compared numerically")
+    (is (nil? (srv/check-headers
+               header-server
+               (header-call {"region" "Hello, 世界"})
+               (assoc (header-standard)
+                      "mcp-param-region"
+                      (p/header-value "Hello, 世界"))))))
+
+  (testing "declared body values require matching headers"
+    (is (= -32020 (get-in (srv/check-headers
+                           header-server
+                           (header-call {"region" "us-west1"})
+                           (header-standard))
+                          ["error" "code"])))
+    (is (= -32020 (get-in (srv/check-headers
+                           header-server
+                           (header-call {"region" "us-west1"})
+                           (assoc (header-standard) "mcp-param-region" "eu"))
+                          ["error" "code"]))))
+
+  (testing "malformed and undeclared Mcp-Param-* are rejected"
+    (is (= -32020 (get-in (srv/check-headers
+                           header-server
+                           (header-call {"region" "Hello"})
+                           (assoc (header-standard)
+                                  "mcp-param-region" "=?base64?SGVsbG8?="))
+                          ["error" "code"])))
+    (is (= -32020 (get-in (srv/check-headers
+                           header-server
+                           (header-call {"region" "us-west1"})
+                           (assoc (header-standard)
+                                  "mcp-param-region" "us-west1"
+                                  "mcp-param-extra" "spoof"))
+                          ["error" "code"])))))
+
+(deftest extensions-are-declared-capabilities-test
+  (testing "`:extensions` 原样声明；空设置发 `{}`"
+    (let [s (srv/server {:tools [weather-tool]
+                         :extensions {"io.example/one" {:features ["a"]}
+                                      :io.example/two nil}})
+          r (result-of (srv/handle-message s (modern-req "server/discover")))]
+      (is (= {"io.example/one" {:features ["a"]}
+              "io.example/two" {}}
+             (get-in r ["capabilities" :extensions]))
+          "capabilities 是 Clojure map，wire 层统一编 JSON")))
+  (testing "不配置就不谎报扩展"
+    (is (not (contains? (get (result-of
+                              (srv/handle-message (test-server)
+                                                  (modern-req "server/discover")))
+                             "capabilities")
+                        :extensions)))))
+
+(deftest modern-result-contract-is-stable-test
+  (testing "handler 可带 result._meta，但 modern 响应一定有 resultType/server identity"
+    (let [s (srv/server {:tools [(assoc weather-tool :handler
+                                        (fn [_ _]
+                                          {"content" []
+                                           "_meta" {p/meta-server-info {:name "handler" :version "9"}}}))]})
+          r (result-of (srv/handle-message s (modern-req "tools/call"
+                                                         {"name" "get_weather"})))]
+      (is (= "complete" (get r "resultType")))
+      (is (= {:name "handler" :version "9"} (get-in r ["_meta" p/meta-server-info]))))))
+
+(deftest modern-ping-is-not-a-method-test
+  (let [e (error-of (srv/handle-message (test-server) (modern-req "ping")))]
+    (is (= -32601 (get e "code")))))
+
+;;; ============================================================
+;;; MRTR
+;;; ============================================================
+
+(deftest input-required-helpers-validate-shape-test
+  (let [req (srv/elicitation-request {"message" "批准吗?"})]
+    (is (= "elicitation/create" (get req "method")))
+    (is (= "sampling/createMessage"
+           (get (srv/sampling-request {"maxTokens" 10}) "method")))
+    (is (= "roots/list" (get (srv/roots-request {}) "method")))
+    (let [r (srv/input-required
+             {:requests {"approval" req}
+              :state "opaque-signed-state"})]
+      (is (= "input_required" (get r "resultType")))
+      (is (= req (get-in r ["inputRequests" "approval"])))
+      (is (= "opaque-signed-state" (get r "requestState")))))
+  (testing "至少要有 requests 或 state"
+    (is (thrown? clojure.lang.ExceptionInfo (srv/input-required {}))))
+  (testing "request key / method / params / state 形态错误当场抛"
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (srv/input-required {:requests {:kw (srv/elicitation-request {})}})))
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (srv/input-required {:requests {"bad" {"method" "unknown"}}})))
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (srv/input-required {:requests {"bad" (srv/elicitation-request "no")}})))
+    (is (thrown? clojure.lang.ExceptionInfo (srv/input-required {:state 1})))))
+
+(deftest multi-round-trip-loopback-test
+  (let [calls (atom [])
+        mrtr-tool
+        {:name "confirm"
+         :description "两轮 MRTR"
+         :parameters {"type" "object" "properties" {}}
+         :handler
+         (fn [args _]
+           (if (contains? args "inputResponses")
+             (do (swap! calls conj (:input args))
+                 "已确认")
+             (srv/input-required
+              {:requests {"approval" (srv/elicitation-request
+                                      {"message" "批准操作？"})}
+               :state "signed-state"})))}
+        s (srv/server {:tools [mrtr-tool]})
+        transport (fn [msg] (srv/handle-message s msg))]
+    (testing "自动模式：handler 拿到 requests/state，重试带 inputResponses/requestState"
+      (let [seen (atom [])
+            log (atom [])
+            recording (fn [msg] (swap! log conj msg) (srv/handle-message s msg))
+            c (mc/client {:transport recording
+                          :input-required
+                          {:auto-fulfill true
+                           :handler (fn [{:keys [requests state round]}]
+                                      (swap! seen conj {:requests requests :state state
+                                                        :round round})
+                                      {"action" "accept"})}})]
+        (is (= "已确认"
+               (get-in (mc/call-tool c "confirm" {}) ["content" 0 "text"])))
+        (is (= 1 (count @seen)))
+        (is (= 1 (:round (first @seen))))
+        (is (= "signed-state" (:state (first @seen))))
+        (is (= {"message" "批准操作？"}
+               (get-in (:requests (first @seen)) ["approval" "params"])))
+        (let [calls (filter #(= "tools/call" (get % "method")) @log)]
+          (is (= ["tools/call" "tools/call"] (mapv #(get % "method") calls)))
+          (is (not= (get-in (first calls) ["id"])
+                    (get-in (second calls) ["id"])))
+          (is (= {"action" "accept"}
+                 (get-in (second calls) ["params" "inputResponses"])))
+          (is (= "signed-state"
+                 (get-in (second calls) ["params" "requestState"])))))
+    (testing "manual 模式原样返回 input_required"
+      (let [c (mc/client {:transport transport})]
+        (is (p/input-required? (mc/call-tool c "confirm" {}))))))))
 
 ;;; ============================================================
 ;;; legacy
@@ -259,3 +446,102 @@
         (is (= 2 (count lines)) "一条 tools/list 响应 + 一条 parse-error；通知**不回**")
         (is (= 3 (count (get-in (p/parse (first lines)) ["result" "tools"]))))
         (is (= -32700 (get-in (p/parse (second lines)) ["error" "code"])))))))
+
+(defn- subscription-server []
+  (srv/server {:tools [weather-tool]
+               :subscriptions {:tools-list-changed true
+                               :resources-list-changed true
+                               :prompts-list-changed false
+                               :resource-subscriptions ["mem://note"]
+                               :events (fn [{:keys [_id filter]}]
+                                         (if (get filter "toolsListChanged")
+                                           [{"method" "notifications/tools/list_changed"}
+                                            {"method" "notifications/tools/list_changed"}]
+                                           []))}}))
+
+(deftest subscriptions-listen-seam-test
+  (let [req (modern-req "subscriptions/listen"
+                        {"notifications"
+                         {:tools-list-changed true
+                          :prompts-list-changed true
+                          :resources-list-changed true
+                          :resource-subscriptions ["mem://note" "mem://secret"]}})]
+    (testing "返回订阅 seam，filter 是请求 ∩ server 声明"
+      (let [sub (srv/handle-message (subscription-server) req)]
+        (is (instance? im.ttalk.agent.mcp.server.Subscription sub))
+        (is (true? (:subscription sub)))
+        (is (= 1 (:id sub)))
+        (is (= {"toolsListChanged" true
+                "resourcesListChanged" true
+                "resourceSubscriptions" ["mem://note"]}
+               (:filter sub)))
+        (is (= 2 (count ((:events sub))))))
+      (testing "serve-subscription! 顺序是 ack → events → graceful close"
+        (let [sub (srv/handle-message (subscription-server) req)
+              frames (atom [])]
+          (is (= 4 (srv/serve-subscription! sub #(swap! frames conj %))))
+          (let [[ack ev-1 ev-2 close] @frames]
+            (is (= "notifications/subscriptions/acknowledged" (get ack "method")))
+            (is (every? #(= 1 (p/subscription-id-of %)) [ack ev-1 ev-2]))
+            (is (= "notifications/tools/list_changed" (get ev-1 "method")))
+            (is (= "notifications/tools/list_changed" (get ev-2 "method")))
+            (is (= 1 (get close "id")))
+            (is (= 1 (get-in close ["result" "_meta" p/meta-subscription-id])))
+            (is (contains? (get close "result") "resultType"))))))
+
+    (testing "没有 server 支持的 filter → invalid params"
+      (let [e (error-of (srv/handle-message
+                         (subscription-server)
+                         (modern-req "subscriptions/listen"
+                                     {"notifications" {:prompts-list-changed true}})))]
+        (is (= -32602 (get e "code")))))
+
+    (testing "没声明 subscriptions → invalid params"
+      (let [e (error-of (srv/handle-message
+                         (test-server)
+                         (modern-req "subscriptions/listen"
+                                     {"notifications" {:tools-list-changed true}})))]
+        (is (= -32602 (get e "code")))))))
+
+(deftest cache-hints-test
+  (testing "装配期拒绝非法 TTL / scope"
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (srv/server {:cache-hints {:default {:ttl-ms -1 :cache-scope :private}}})))
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (srv/server {:cache-hints {:default {:ttl-ms 1 :cache-scope :internal}}})))
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (srv/server {:cache-hints {:resources {1 {:ttl-ms 1 :cache-scope :private}}}}))))
+
+  (let [s (srv/server
+           {:tools [weather-tool]
+            :resources [{:uri "mem://note" :name "note" :read (fn [_] "note")}]
+            :resource-templates [{:uri-template "mem://notes/{id}" :name "note template"}]
+            :cache-hints {:default {:ttl-ms 60000 :cache-scope :private}
+                          :ops {:tools-list {:ttl-ms 300000 :cache-scope :public}
+                                :resources-templates {:ttl-ms 120000 :cache-scope :private}}
+                          :resources {"mem://note" {:ttl-ms 1000 :cache-scope :private}}}})]
+    (testing "modern discovery 用 default，仍是精确 wire 字段"
+      (let [r (result-of (srv/handle-message s (modern-req "server/discover")))]
+        (is (= 60000 (get r "ttlMs")))
+        (is (= "private" (get r "cacheScope")))))
+
+    (testing "operation hint 比 default 更具体；resource URI 又比 operation 更具体"
+      (let [list-result (result-of (srv/handle-message
+                                    s (modern-req "tools/list")))
+            template-result (result-of (srv/handle-message
+                                        s (modern-req "resources/templates/list")))
+            read-result (result-of (srv/handle-message
+                                    s (modern-req "resources/read" {"uri" "mem://note"})))]
+        (is (= 300000 (get list-result "ttlMs")))
+        (is (= "public" (get list-result "cacheScope")))
+        (is (= 120000 (get template-result "ttlMs")))
+        (is (= 1000 (get read-result "ttlMs")))))
+
+    (testing "legacy 响应永远不带 cache hint"
+      (let [legacy (fn [method params]
+                     (result-of (srv/handle-message
+                                 s {"jsonrpc" "2.0" "id" 1 "method" method
+                                    "params" params})))]
+        (is (nil? (get (legacy "tools/list" {}) "ttlMs")))
+        (is (nil? (get (legacy "tools/list" {}) "cacheScope")))
+        (is (nil? (get (legacy "resources/read" {"uri" "mem://note"}) "ttlMs")))))))

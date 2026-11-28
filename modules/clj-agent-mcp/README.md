@@ -9,7 +9,7 @@ MCP（Model Context Protocol）的 **client + server 两侧**，实现到规范
 唯一的内部依赖是零依赖的 `clj-http`：Streamable HTTP 传输建在它上面（`http-transport` 的
 `:client` / `:proxy` 选项、SSE 响应体按 WHATWG 分帧），见 `designs/http-module.md`。
 
-## 2026-07-28 改了什么（为什么这不是"升级"而是重写）
+## 2026-07-28 改了什么（为什么这不是“升级”而是重写）
 
 | | legacy（≤ 2025-11-25） | modern（≥ 2026-07-28） |
 |---|---|---|
@@ -19,6 +19,10 @@ MCP（Model Context Protocol）的 **client + server 两侧**，实现到规范
 | 结果 | 就是 result 对象 | 多一个 `resultType`（`complete` / `input_required`） |
 | roots / sampling / logging | 正常特性 | **全部 deprecated**（SEP-2577） |
 | 新错误码 | — | `-32020` 头不匹配 / `-32021` 缺客户端能力 / `-32022` 版本不支持 |
+
+modern 侧在本模块已经实现：无握手 discovery、每请求 envelope 校验、MRTR、
+`subscriptions/listen` seam、result cache hints 和 `x-mcp-header` 参数镜像。
+legacy 语义继续保留；这不是一次破坏性替换。
 
 ## 命名空间
 
@@ -57,6 +61,50 @@ MCP（Model Context Protocol）的 **client + server 两侧**，实现到规范
 
 时代是 **server 的属性**，判一次记住，后续请求都按它走。
 
+### Multi Round-Trip Requests
+
+工具 / resource / prompt handler 可以返回 `input_required`，客户端再带着
+`inputResponses` 重试。缺省是 manual 模式；打开 `:auto-fulfill` 后，应用层
+handler 决定答案，协议状态机由 client 完成：
+
+```clojure
+(mc/client {:url "https://example.com/mcp"
+            :input-required
+            {:auto-fulfill true
+             :handler (fn [{:keys [requests state round]}]
+                        {"approval" "yes"})}})
+```
+
+重试使用新的 JSON-RPC id，最多 3 轮；MRTR retry 永远绕过 result cache。
+
+### Subscriptions
+
+`mc/listen!` 返回 ack、server 接受的 filter、事件 stream 和显式 `close!`。
+HTTP 用 POST + SSE 长读；循环传输直接拿到 `srv/Subscription` record。
+**没有自动重连**——2026 已删除 resume，静默重连会藏掉断点：
+
+```clojure
+(let [{:keys [stream close!]} (mc/listen! c {:tools-list-changed true})]
+  ;; 从 stream 消费事件；变更处理完成后显式 close!
+  (close!))
+```
+
+### Cacheable results
+
+server 用 `:cache-hints` 声明默认、按 operation 或按 resource URI 的
+`ttlMs` / `cacheScope`；client 只缓存六个规范允许的只读方法。调用侧可用
+`:cache-mode :use | :refresh | :bypass` 控制，`:cache-partition` 隔离 private
+缓存。`mc/invalidate-cache!` / `mc/invalidate-list!` / `mc/invalidate-resource!`
+是精确失效入口。
+
+### Parameter header mirroring
+
+工具 schema 的 property 可以声明 `x-mcp-header`。HTTP client 从 `tools/list`
+记住原始 schema，`tools/call` 时把 body 参数镜像成 `Mcp-Param-*` 头；非 ASCII
+值用严格的 `=?base64?<UTF-8 Base64>?=` sentinel。boolean、integer、string 按
+协议比较；object / array 不能镜像。server 会拒绝缺失、不一致、未声明或非法头，
+错误仍是 `-32020`。
+
 ## 服务端
 
 ```clojure
@@ -64,8 +112,14 @@ MCP（Model Context Protocol）的 **client + server 两侧**，实现到规范
 
 (def s (srv/server {:name "clj-agent" :version "0.3"
                     :instructions "这台机器上的工具。"
+                    :cache-hints {:default {:ttl-ms 60000 :cache-scope :private}}
+                    :extensions {"io.example/list" {:pages true}}
                     :tools [{:name "get_weather" :description "查天气"
-                             :parameters {"type" "object" …}
+                             :parameters
+                             {"type" "object"
+                              "properties"
+                              {"city" {"type" "string"
+                                       "x-mcp-header" "City"}}}
                              :handler (fn [args ctx] "晴")}]}))
 
 (srv/stdio-server! s)          ;; 阻塞
@@ -77,7 +131,8 @@ MCP（Model Context Protocol）的 **client + server 两侧**，实现到规范
 
 **HTTP 绑定不在模块里**（`design-principles` §2：web 服务端依赖不进库）。
 接线三步见 [`examples/mcp/server_example.clj`](../../examples/mcp/server_example.clj)：
-先 `check-headers`（三个头要与信封一致，不一致回 `-32020`）→ `handle-message`
+先 `check-headers`（三个标准头要与信封一致，`Mcp-Param-*` 还要与
+`x-mcp-header` 声明一致；不一致回 `-32020`）→ `handle-message`
 → 通知返回 nil 时回 202 空体。
 
 ## 几条要知道的
@@ -90,10 +145,11 @@ MCP（Model Context Protocol）的 **client + server 两侧**，实现到规范
    JSON-RPC 错误是"我们之间说话出了问题"（抛出来）。两者在客户端与服务端都分开；
 4. **服务端默认不外泄异常消息**。对面是外部客户端，异常消息里常有路径与内部结构；
    缺省只回类名，完整消息进日志。本地开发用 `:expose-error-messages? true`；
-5. **没做**：MRTR 的多轮状态机（`input_required` 结果原样返回，`protocol/input-required?`
-   可判）、`subscriptions/listen` 长流、OAuth（`:headers` 自己塞 token）。
-   server→client 的请求（elicitation）只在 stdio 上到得了——HTTP 那侧要从 SSE 流里
-   持续读，本模块的 HTTP 传输只取第一条 `data:`。
+5. **兼容边界**：modern client 是可选路径；钉住 legacy `:protocol-version` 或对面
+   不支持 discovery 时继续走 `initialize`。server 仍接受 legacy `initialize`。
+   OAuth 框架未实现，token 先放 `:headers`。Tasks / Apps / Events 扩展和完整
+   OAuth flow 明确不在本轮范围。HTTP server→client 请求要靠调用方接住 streaming
+   body；本模块只提供 MRTR 构造与状态机。
 
 ## 测试
 

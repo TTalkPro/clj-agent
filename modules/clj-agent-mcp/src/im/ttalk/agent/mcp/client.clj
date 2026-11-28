@@ -36,6 +36,7 @@
    调用方要接就自己接——不替想象中的用户把 MRTR 的整套状态机写出来。"
   (:require [im.ttalk.agent.mcp.protocol :as p]
             [im.ttalk.agent.mcp.transport :as t]
+            [im.ttalk.agent.mcp.server :as srv]
             [taoensso.timbre :as log]))
 
 (set! *warn-on-reflection* true)
@@ -74,16 +75,21 @@
    - `:capabilities`     声明的客户端能力，缺省 `protocol/default-client-capabilities`
    - `:protocol-version` **钉死**版本（给了就不做时代探测，直接按它走）
    - `:server-id`        本地标识，日志与工具归属用
-   - `:headers` / `:timeout-ms` / `:env` / `:dir` / `:on-notification` 透传给传输"
+   - `:headers` / `:timeout-ms` / `:env` / `:dir` / `:on-notification` 透传给传输
+   - `:response-cache-store` 可选的共享 cache atom；不传时每个 client 一个内存 atom"
   [{:keys [transport url command] :as opts}]
   (let [tp (cond
              transport transport
              url (t/http-transport opts)
              command (t/stdio-transport opts)
              :else (throw (ex-info "client 需要 :transport / :url / :command 之一" {})))]
-    {:opts opts
+    {:opts (assoc opts :cache-partition (or (:cache-partition opts)
+                                            (str (gensym "mcp-cache-"))))
      :transport tp
      :next-id (let [n (atom 0)] #(swap! n inc))
+     :cache (or (:response-cache-store opts) (atom {}))
+     ;; SEP-2243：保存 tools/list 里的原定义，call-tool 才能提取 Mcp-Param-*。
+     :tools (atom {})
      ;; 一个 client 一个状态：时代、协商出来的版本、server 自述
      :state (atom {:era nil
                    :protocol-version (:protocol-version opts)
@@ -102,12 +108,18 @@
      :client-capabilities (or (:capabilities o) p/default-client-capabilities)}))
 
 (defn- send-request!
-  "发一条请求并**把错误抛出来**。`version` 显式传（探测阶段还没有 era）。"
-  [c method-name params {:keys [protocol-version] :as env}]
+  "发一条请求并**把错误抛出来**。`version` 显式传（探测阶段还没有 era）。
+
+   `:headers` 是 transport per-request 头；`:tool-schema` 只给 HTTP transport
+   提取 `Mcp-Param-*`；非 HTTP transport 的 `send!` 会忽略这两个选项。"
+  [c method-name params {:keys [protocol-version headers tool-schema] :as env}]
   (let [msg (p/request method-name params
                        (assoc env :id ((:next-id c))
                               :protocol-version protocol-version))
-        resp (t/send! (:transport c) msg)]
+        resp (t/send! (:transport c) msg
+                      (cond-> {}
+                        (seq headers) (assoc :headers headers)
+                        tool-schema (assoc :tool-schema tool-schema)))]
     (if-let [err (p/response-error resp)]
       (throw (mcp-error err method-name))
       (p/response-result resp))))
@@ -232,6 +244,188 @@
    (ensure-connected! c)
    (send-request! c (p/method method-key) params (envelope-opts c))))
 
+(def ^:private mrtr-methods
+  #{(p/method :tools-call)
+    (p/method :resources-read)
+    (p/method :prompts-get)})
+
+;; cache helpers 定义在下节；这里先声明，让 MRTR 入口保持与普通调用相邻。
+(declare cached-request!)
+
+(defn- fulfill-input-required!
+  "MRTR 客户端循环：原始请求终止后，用**新 JSON-RPC id**重试。
+
+   handler 只看到应用层形状（`inputRequests` + opaque `requestState`）。
+   responses 不做 schema 校验——和用户/模型交互的一方才最了解各请求的语义。"
+  [c method-key original-params request-opts first-result
+   {:keys [auto-fulfill max-rounds handler] :or {max-rounds 3}}]
+  (if (and (p/input-required? first-result)
+           (contains? mrtr-methods (p/method method-key))
+           (true? auto-fulfill)
+           (fn? handler))
+    (loop [result first-result round 1]
+      (if (and (p/input-required? result) (<= round max-rounds))
+        (let [responses (try
+                          (handler {:requests (get result "inputRequests")
+                                    :state (get result "requestState")
+                                    :round round})
+                          (catch Throwable t
+                            (log/warn "MCP MRTR handler 抛异常:" (.getMessage t))
+                            ::handler-error))]
+          (if (map? responses)
+            (let [retry-params (cond-> (assoc original-params "inputResponses" responses)
+                                 (contains? result "requestState")
+                                 (assoc "requestState" (get result "requestState")))
+                  next-result (send-request! c (p/method method-key)
+                                             retry-params
+                                             (merge (envelope-opts c)
+                                                    (select-keys request-opts
+                                                                 [:headers :tool-schema])))]
+              (recur next-result (inc round)))
+            result))
+        result))
+    first-result))
+
+(defn- request-mrtr!
+  "三个规范允许 MRTR 的方法都走这里；其他方法保持普通 request!。"
+  ([c method-key params] (request-mrtr! c method-key params {}))
+  ([c method-key params {:keys [cache-mode cache-partition tool-schema]}]
+   (let [cfg (get-in c [:opts :input-required])
+         r (cached-request! c method-key params
+                            {:cache-mode cache-mode
+                             :cache-partition cache-partition
+                             :tool-schema tool-schema})]
+     (fulfill-input-required! c method-key params
+                              {:tool-schema tool-schema} r cfg))))
+
+;;; ============================================================
+;;; cache
+;;; ============================================================
+
+(def ^:private cacheable-verbs
+  "规范允许缓存的六个操作。工具调用与 prompt get 不在其中。"
+  #{(p/method :discover)
+    (p/method :tools-list)
+    (p/method :resources-list)
+    (p/method :resources-templates)
+    (p/method :resources-read)
+    (p/method :prompts-list)})
+
+(defn- normalize-cache-params
+  "缓存 key 的轻量规范化：nil → {}，keyword key → wire string key。"
+  [params]
+  (cond
+    (nil? params) {}
+    (map? params) (into {}
+                        (map (fn [[k v]]
+                               [(if (keyword? k) (name k) (str k))
+                                (normalize-cache-params v)]))
+                        params)
+    (sequential? params) (mapv normalize-cache-params params)
+    (keyword? params) (name params)
+    :else params))
+
+(defn- cache-partition-for
+  "private entry 的 partition。public entry 写入 :public 分区，读取时做第二探针。"
+  [c {:keys [cache-partition]}]
+  (let [global (get-in c [:opts :cache-partition])]
+    (or cache-partition global)))
+
+(defn- cache-key
+  [c method params {:keys [cache-mode] :as opts}]
+  (let [st @(:state c)]
+    [(or (:server-info st) {})
+     [(:era st) (:protocol-version st)]
+     method
+     (normalize-cache-params params)
+     (cache-partition-for c opts)]))
+
+(defn- cache-scope-and-ttl
+  [result]
+  (let [scope (get result "cacheScope")
+        ttl (get result "ttlMs")]
+    (when (and (contains? #{"public" "private"} scope)
+               (int? ttl) (pos? ttl))
+      [scope ttl])))
+
+(defn- cache-write!
+  "按 server 声明的 scope 落到 private/public 分区；另一个分区同 key 移除，避免 scope 翻转后旧条目遮住新条目。"
+  [c private-key public-key result]
+  (when-let [[scope ttl] (cache-scope-and-ttl result)]
+    (let [entry {:result result
+                 :expires-at (+ (System/currentTimeMillis) ttl)
+                 :scope scope}]
+      (if (= "public" scope)
+        (do (swap! (:cache c) dissoc private-key)
+            (swap! (:cache c) assoc public-key entry))
+        (do (swap! (:cache c) dissoc public-key)
+            (swap! (:cache c) assoc private-key entry))))))
+
+(defn- cache-read!
+  "fresh 命中才返回；过期条目当场移除。"
+  [c key]
+  (let [now (System/currentTimeMillis)
+        {:keys [expires-at result]} (get @(:cache c) key)]
+    (if (and result (> expires-at now))
+      result
+      (do (swap! (:cache c) dissoc key) nil))))
+
+(defn- cached-request!
+  "六个可缓存方法的请求读/写。`:refresh` 强制网络但可写；`:bypass` 两边都跳过；
+   MRTR retry params 直接视为 bypass——interim 生命周期不是 result cache 语义。"
+  [c method-key params opts]
+  (ensure-connected! c)
+  (let [{:keys [cache-mode]} opts
+        cache-mode (or cache-mode :use)
+        method (p/method method-key)
+        cache? (contains? cacheable-verbs method)
+        bypass? (or (not cache?)
+                    (= :bypass cache-mode)
+                    (contains? params "inputResponses")
+                    (contains? params "requestState"))
+        key (cache-key c method params opts)
+        public-key (cache-key c method params
+                              (assoc opts :cache-partition :public))]
+    (if bypass?
+      (let [r (send-request! c method params
+                             (merge (envelope-opts c)
+                                    (select-keys opts [:headers :tool-schema])))]
+        r)
+      (or (when (= :use cache-mode)
+            (or (cache-read! c key)
+                (cache-read! c public-key)))
+          (let [r (send-request! c method params
+                                 (merge (envelope-opts c)
+                                        (select-keys opts [:headers :tool-schema])))]
+            (cache-write! c key public-key r)
+            r)))))
+
+(defn invalidate-cache!
+  "清空这个 client 的内存 result cache。server 变更源可按需调用更细的两个 helper。"
+  [c] (reset! (:cache c) {}) nil)
+
+(defn invalidate-list!
+  "一个 list 变更后移除该方法的所有缓存页。"
+  [c method-key]
+  (let [method (p/method method-key)]
+    (swap! (:cache c)
+           (fn [m] (into {} (remove #(= method (nth (key %) 2)) m))))
+    nil))
+
+(defn invalidate-resource!
+  "资源变更后只移除该 URI 的 read cache。"
+  [c uri]
+  (swap! (:cache c)
+         (fn [m]
+           (into {}
+                 (remove (fn [entry]
+                           (let [[_ _ method params _] (key entry)]
+                             (and (= (p/method :resources-read) method)
+                                  (= (normalize-cache-params {"uri" uri})
+                                     params))))
+                         m))))
+  nil)
+
 (def ^:private max-pages
   "分页上限。**不是防御性机器**：`nextCursor` 由对面给，server 有 bug 就是无限循环，
    而循环里每一圈都是一次网络往返。撞上了记一条 warn，不静默截断。"
@@ -239,9 +433,12 @@
 
 (defn- list-all
   "翻页取全部。`k` 是结果里装数组的键（`\"tools\"` / `\"resources\"` / `\"prompts\"`）。"
-  [c method-key k]
-  (loop [cursor nil acc [] page 0]
-    (let [r (request! c method-key (cond-> {} cursor (assoc "cursor" cursor)))
+  ([c method-key k] (list-all c method-key k {}))
+  ([c method-key k cache-opts]
+   (loop [cursor nil acc [] page 0]
+    (let [r (cached-request! c method-key
+                             (cond-> {} cursor (assoc "cursor" cursor))
+                             cache-opts)
           items (into acc (or (get r k) []))
           next-cursor (get r "nextCursor")]
       (cond
@@ -249,34 +446,178 @@
         (>= (inc page) max-pages)
         (do (log/warn "MCP" (name method-key) "分页超过" max-pages "页，已停止翻页")
             items)
-        :else (recur next-cursor items (inc page))))))
+        :else (recur next-cursor items (inc page)))))))
 
 (defn list-tools
-  "`tools/list` → 工具数组（**原样**，含 `_meta` / `outputSchema` / `annotations`）。"
-  [c] (list-all c :tools-list "tools"))
+  "`tools/list` → 工具数组（**原样**，含 `_meta` / `outputSchema` / `annotations`）。
+
+   modern 客户端 MUST 剔除 `x-mcp-header` 非法定义；有效的原定义记下来供
+   `call-tool` 生成参数镜像头。"
+  ([c] (list-tools c {}))
+  ([c cache-opts]
+   (let [tools (list-all c :tools-list "tools" cache-opts)]
+     (let [valid (if (= :modern (era c))
+                   (into []
+                         (keep (fn [tool]
+                                 (let [schema (get tool "inputSchema")]
+                                   (if (p/valid-header-schema? schema)
+                                     tool
+                                     (do (log/warn "MCP 剔除非法 x-mcp-header tool:"
+                                                   (get tool "name")
+                                                   (:reason (p/header-declarations-result schema)))
+                                         nil)))))
+                         tools)
+                   ;; stdio / loopback 可以忽略 x-mcp-header；但 call-tool
+                   ;; 仍要拿得到原定义，保证既有调用路径不变。
+                   tools)]
+       (reset! (:tools c) (into {} (map (juxt #(get % "name") identity)) valid))
+       valid))))
 
 (defn call-tool
   "`tools/call` → 结果原样：`{content, structuredContent?, isError?}`。
 
    **不替调用方解释 `isError`**：那是「工具自己失败了」，与「协议出错」是两回事
    （后者会抛）。要文本用 `mcp.tools/result-text`。"
-  [c tool-name args]
-  (request! c :tools-call {"name" tool-name "arguments" (or args {})}))
+  ([c tool-name args] (call-tool c tool-name args {}))
+  ([c tool-name args cache-opts]
+   (let [schema (or (:tool-schema cache-opts)
+                    (get @(:tools c) tool-name))]
+     (request-mrtr! c :tools-call {"name" tool-name "arguments" (or args {})}
+                    (cond-> cache-opts
+                      schema (assoc :tool-schema schema))))))
 
-(defn list-resources [c] (list-all c :resources-list "resources"))
-(defn list-resource-templates [c] (list-all c :resources-templates "resourceTemplates"))
+(defn list-resources
+  ([c] (list-resources c {}))
+  ([c cache-opts] (list-all c :resources-list "resources" cache-opts)))
+
+(defn list-resource-templates
+  ([c] (list-resource-templates c {}))
+  ([c cache-opts] (list-all c :resources-templates "resourceTemplates" cache-opts)))
 
 (defn read-resource
   "`resources/read` → `{contents [...]}`。"
-  [c uri] (request! c :resources-read {"uri" uri}))
+  ([c uri] (read-resource c uri {}))
+  ([c uri cache-opts] (request-mrtr! c :resources-read {"uri" uri} cache-opts)))
 
-(defn list-prompts [c] (list-all c :prompts-list "prompts"))
+(defn list-prompts
+  ([c] (list-prompts c {}))
+  ([c cache-opts] (list-all c :prompts-list "prompts" cache-opts)))
 
 (defn get-prompt
   "`prompts/get` → `{description?, messages [...]}`。"
   ([c prompt-name] (get-prompt c prompt-name nil))
-  ([c prompt-name args]
-   (request! c :prompts-get (cond-> {"name" prompt-name}
-                              (seq args) (assoc "arguments" args)))))
+  ([c prompt-name args] (get-prompt c prompt-name args {}))
+  ([c prompt-name args cache-opts]
+   (request-mrtr! c :prompts-get (cond-> {"name" prompt-name}
+                              (seq args) (assoc "arguments" args))
+                  cache-opts)))
 
-(defn ping [c] (request! c :ping {}))
+(defn ping
+  "legacy `ping`。modern 已移除该方法：本地先拦下，避免发已知不合法请求。"
+  [c]
+  (when (= :modern (era c))
+    (throw (ex-info "ping 在 MCP 2026-07-28 已移除" {:era :modern})))
+  (request! c :ping {}))
+
+(defn- accepted-filters?
+  "ack 的 filter 必须是请求 filter 的子集：boolean 不得凭空变 true，resource URI 不得扩大。"
+  [requested accepted]
+  (and (or (not (get requested "toolsListChanged")) (true? (get accepted "toolsListChanged")))
+       (or (not (get requested "promptsListChanged")) (true? (get accepted "promptsListChanged")))
+       (or (not (get requested "resourcesListChanged")) (true? (get accepted "resourcesListChanged")))
+       (every? (set (get accepted "resourceSubscriptions"))
+               (get requested "resourceSubscriptions"))))
+
+(defn listen!
+  "打开 `subscriptions/listen`。**不自动重连**——2026 已删除 resume，静默重连只会
+   把事件断点藏起来。返回 `{:id :requested :accepted :stream :close!}`。
+
+   HTTP 首帧必须是 ack；loopback 可直接拿到 server `Subscription` record，
+   由本函数先构造并校验同一条 ack。`:stream` 带 `:future`，可等待 graceful close。"
+  ([c filters] (listen! c filters nil))
+  ([c filters {:keys [on-message on-close timeout-ms] :or {timeout-ms 30000}}]
+   (ensure-connected! c)
+   (let [requested (or (p/normalize-filters filters)
+                       (throw (ex-info "subscriptions/listen 至少要 opt-in 一个 filter" {})))
+         id ((:next-id c))
+         req (p/request (p/method :subscriptions-listen)
+                        {"notifications" requested}
+                        (assoc (envelope-opts c) :id id))
+         state (atom {:era (era c) :id id :requested requested :closed? false})
+         handle (atom nil)
+         close-fn (fn []
+                    (swap! state assoc :closed? true)
+                    (when-let [{:keys [cancel]} @handle] (cancel)))]
+     (swap! state assoc :close! close-fn)
+     (if (instance? im.ttalk.agent.mcp.transport.HttpTransport (:transport c))
+       (let [ack (promise)
+             result (promise)
+             first-message? (atom true)
+             h (t/stream-listen! (:transport c)
+                                 {:request req
+                                  :first-byte-ms timeout-ms
+                                  :idle-ms timeout-ms
+                                  :on-message
+                                  (fn [msg]
+                                    (cond
+                                      (and @first-message?
+                                           (not= (p/method :subscriptions-acknowledged)
+                                                 (get msg "method")))
+                                      (do (deliver ack ::not-ack)
+                                          (when on-message (on-message msg)))
+
+                                      @first-message?
+                                      (let [accepted (get-in msg ["params" "notifications"])
+                                            sid (p/subscription-id-of msg)]
+                                        (if (and (= id sid) (accepted-filters? requested accepted))
+                                          (do (swap! state assoc :accepted accepted)
+                                              (deliver ack {:id sid :accepted accepted})
+                                              (reset! first-message? false)
+                                              (when on-message (on-message msg)))
+                                          (deliver ack ::bad-ack)))
+
+                                      (and (contains? msg "result") (= id (get msg "id")))
+                                      (do (when on-message (on-message msg))
+                                          (swap! state assoc :close-result (p/response-result msg))
+                                          (deliver result ::closed)
+                                          (when on-close (on-close (:close-result @state))))
+
+                                      :else
+                                      (do (reset! first-message? false)
+                                          (when on-message (on-message msg)))))})]
+         (reset! handle h)
+         (swap! state assoc :stream (select-keys h [:future :cancel]))
+         (let [first-ack (deref ack timeout-ms ::timeout)]
+           (cond
+             (map? first-ack) (assoc @state :ack first-ack)
+             (= ::not-ack first-ack)
+             (throw (ex-info "subscriptions/listen 首帧不是 ack" {:id id}))
+             (= ::bad-ack first-ack)
+             (throw (ex-info "subscriptions/listen ack 与请求不匹配" {:id id}))
+             :else
+             (throw (ex-info "subscriptions/listen ack 超时" {:id id :timeout-ms timeout-ms})))))
+       ;; 非 HTTP transport：server handle-message 返回 Subscription seam（loopback）。
+       (let [r (t/send! (:transport c) req)]
+         (if-let [err (p/response-error r)]
+           (throw (mcp-error err (p/method :subscriptions-listen)))
+           (if-not (instance? im.ttalk.agent.mcp.server.Subscription r)
+             (throw (ex-info "transport 不支持 subscriptions/listen 长流" {:response r}))
+             (let [{:keys [id filter events close-result]} r
+                   accepted filter
+                   ack {:id id :accepted accepted}]
+                 (when-not (accepted-filters? requested accepted)
+                   (throw (ex-info "subscriptions/listen ack 与请求不匹配" {:requested requested :accepted accepted})))
+               (let [h {:future (future
+                                  (when on-message (on-message (p/subscription-acknowledged id accepted)))
+                                  (run! (fn [event]
+                                          (when-not (:closed? @state)
+                                            (when on-message (on-message event))))
+                                        (events))
+                                  (when on-message (on-message close-result))
+                                  (swap! state assoc :close-result (p/response-result close-result))
+                                  (when on-close (on-close (:close-result @state)))
+                                  @state)
+                         :cancel close-fn}]
+                 (reset! handle h)
+                 (swap! state assoc :accepted accepted :stream (select-keys h [:future :cancel]))
+                 (assoc @state :ack ack))))))))))

@@ -46,7 +46,8 @@
         (check (some? (mc/instructions c)) "instructions 拿到了")
 
         (let [tools (mc/list-tools c)]
-          (check (= #{"get_weather" "fleet_stats"} (set (map #(get % "name") tools)))
+          (check (= #{"get_weather" "fleet_stats" "region_status"}
+                    (set (map #(get % "name") tools)))
                  "tools/list")
           (check (some? (get (first tools) "inputSchema"))
                  "schema 用的是 inputSchema 这个键名"))
@@ -57,6 +58,10 @@
         (check (= {"total" 128 "online" 97 "unit" "辆"}
                   (get (mc/call-tool c "fleet_stats" {}) "structuredContent"))
                "结构化结果原样过网")
+        (check (= "eu-west:ok"
+                  (get-in (mc/call-tool c "region_status" {"region" "eu-west"})
+                          ["content" 0 "text"]))
+               "x-mcp-header 参数镜像自动随 tools/call 发送")
         (check (= "这是一台 clj-agent 起的 MCP server。"
                   (get-in (mc/read-resource c "mem://readme") ["contents" 0 "text"]))
                "resources/read")
