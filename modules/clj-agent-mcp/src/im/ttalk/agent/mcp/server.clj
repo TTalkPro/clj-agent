@@ -39,9 +39,16 @@
    3. HTTP 的 `MCP-Protocol-Version` / `Mcp-Method` / `Mcp-Name` 头要与信封一致，
       不一致 → `-32020`。头只有传输层看得见，所以这条由 `check-headers`
       提供，web 层在调 `handle-message` 之前先过一遍。"
-  (:require [clojure.string :as str]
+  (:require [cheshire.core :as json]
+            [clojure.string :as str]
             [im.ttalk.agent.mcp.protocol :as p]
-            [taoensso.timbre :as log]))
+            [im.ttalk.agent.mcp.skills :as skills]
+            [taoensso.timbre :as log])
+  (:import (java.nio.charset StandardCharsets)
+           (java.security MessageDigest)
+           (java.util Base64)
+           (javax.crypto Mac)
+           (javax.crypto.spec SecretKeySpec)))
 
 (set! *warn-on-reflection* true)
 
@@ -76,6 +83,16 @@
   (when-not (map? params)
     (throw (ex-info "elicitation params 必须是 map" {:params params})))
   {"method" (p/method :elicitation-create) "params" params})
+
+(defn url-elicitation-request
+  "URL 模式的 elicitation：把用户引到一个地址做带外交互（登录、授权、填密钥）。
+   规范：密钥与凭据 **MUST** 走 URL 模式，不许用 form 模式收。`accept` 只表示用户同意前往，
+   不表示办完了——结果在重试时由 server 自己核对。"
+  [{:keys [url message]}]
+  (when-not (and (string? url) (not (str/blank? url)))
+    (throw (ex-info "URL 模式的 elicitation 需要 :url" {:url url})))
+  (elicitation-request (cond-> {"mode" "url" "url" url}
+                         message (assoc "message" message))))
 
 (defn sampling-request
   "`InputRequiredResult.inputRequests` 里的一项：请求客户端做 model sampling。"
@@ -116,10 +133,78 @@
     (seq requests) (assoc "inputRequests" requests)
     (some? state) (assoc "requestState" state)))
 
+(defn- required-capabilities
+  "一份 `input_required` 结果要求客户端具备哪些能力（按 `inputRequests` 里的方法算）。
+   → 缺的能力路径（字符串）列表；都有 ⇒ []。"
+  [result client-caps]
+  (let [;; wire 上来的是字符串键；loopback 传输直接给 Clojure 值时可能是关键字键 —— 两种都认
+        strs (fn strs [v] (if (map? v) (into {} (map (fn [[k x]] [(if (keyword? k) (name k) (str k)) (strs x)])) v) v))
+        client-caps (strs client-caps)
+        cap (fn [& path] (get-in client-caps (vec path)))
+        has? (fn [& path] (some? (apply cap path)))]
+    (->> (vals (get result "inputRequests"))
+         (keep (fn [req]
+                 (condp = (get req "method")
+                   (p/method :elicitation-create)
+                   (cond (not (has? "elicitation")) "elicitation"
+                         ;; 空对象 = 只支持 form；URL 模式要显式声明
+                         (and (= "url" (get-in req ["params" "mode"])) (not (has? "elicitation" "url"))) "elicitation.url"
+                         (and (not= "url" (get-in req ["params" "mode"]))
+                              (seq (cap "elicitation")) (not (has? "elicitation" "form"))) "elicitation.form")
+                   (p/method :sampling-create) (when-not (has? "sampling") "sampling")
+                   (p/method :roots-list) (when-not (has? "roots") "roots")
+                   nil)))
+         distinct vec)))
+
+;;; ============================================================
+;;; requestState 的完整性
+;;; ============================================================
+
+(defn request-state-codec
+  "`requestState` 的签名编解码（HMAC-SHA256）。
+
+   规范：`requestState` 对客户端不透明，**它影响授权或业务逻辑时 MUST 做完整性保护** ——
+   重试里带回来的那一份是客户端可改的。本模块仍不替 handler 决定状态里放什么，只提供这对函数：
+
+   - `(:encode codec) data`  → 字符串（`<base64url JSON>.<base64url 签名>`）
+   - `(:decode codec) s`     → data；签名不对 / 形状不对 / 不是字符串 ⇒ nil（**不抛**：当作没带状态处理）
+
+   `secret` 是字符串或 byte[]，至少 16 字节；多实例部署要共用同一把。"
+  [secret]
+  (let [^bytes key-bytes (if (string? secret) (.getBytes ^String secret StandardCharsets/UTF_8) secret)
+        _ (when (or (nil? key-bytes) (< (alength key-bytes) 16))
+            (throw (ex-info "request-state-codec 的 secret 至少 16 字节" {})))
+        b64 (.withoutPadding (Base64/getUrlEncoder))
+        sign (fn ^bytes [^bytes payload]
+               (let [mac (Mac/getInstance "HmacSHA256")]
+                 (.init mac (SecretKeySpec. key-bytes "HmacSHA256"))
+                 (.doFinal mac payload)))]
+    {:encode (fn [data]
+               (let [payload (.getBytes ^String (json/generate-string data) StandardCharsets/UTF_8)]
+                 (str (.encodeToString b64 payload) "." (.encodeToString b64 (sign payload)))))
+     :decode (fn [s]
+               (when (string? s)
+                 (let [[p* sig* & more] (str/split s #"\.")]
+                   (when (and p* sig* (empty? more))
+                     (try
+                       (let [payload (.decode (Base64/getUrlDecoder) ^String p*)
+                             sig (.decode (Base64/getUrlDecoder) ^String sig*)]
+                         ;; 定长比较：别让比较时间泄露签名的前缀
+                         (when (MessageDigest/isEqual ^bytes (sign payload) ^bytes sig)
+                           (json/parse-string (String. payload StandardCharsets/UTF_8))))
+                       (catch IllegalArgumentException _ nil)
+                       (catch com.fasterxml.jackson.core.JsonProcessingException _ nil))))))}))
+
 (defn server
   "构造一个 server（**纯值**，没有连接、没有线程）。
 
-   - `:name` / `:version`  自报家门（`Implementation`）
+   - `:name` / `:version`  自报家门（`Implementation`）；另可给 `:title` / `:description` /
+                           `:website-url` / `:icons`（都只用于显示）
+   - `:skills`             Skills 扩展（SEP-2640）：skill 定义的数组，或**零参函数**（每次请求现取，
+                           给目录会变的宿主）。定义形状见 `mcp.skills/skill`。给了就自动声明扩展与 `resources`
+   - `:complete`           `completion/complete` 的 handler：`(fn [{:keys [ref argument context]}] {:values […]})`
+   - `:methods`            扩展方法：`{\"vendor/op\" (fn [params server] result)}`。内建方法优先；
+                           handler 返回结果 map，或 `(method-error code message)` 表示协议错误
    - `:instructions`       用法说明，客户端可能塞进 system prompt
    - `:tools`              内联工具数组 `{:name :description :parameters :handler}`，
                            `:handler` 是 `(fn [args ctx] result)`——**与 clj-agent 的
@@ -137,9 +222,25 @@
    记进 server 日志。本地开发要看细节，把 `:expose-error-messages?` 打开——
    这是一次**显式**的取舍，不是偷偷做的决定。"
   [{:keys [name version tools resources prompts instructions ctx subscriptions
-           resource-templates cache-hints extensions expose-error-messages?]
-    :or {name "clj-agent-mcp" version "0.3"}}]
-  {:info {:name name :version version}
+           resource-templates cache-hints extensions expose-error-messages?
+           title description website-url icons methods complete]
+    :or {name "clj-agent-mcp" version "0.3"}
+    skill-defs :skills}]
+  {:info (cond-> {:name name :version version}
+           title (assoc :title title)
+           description (assoc :description description)
+           website-url (assoc :websiteUrl website-url)
+           (seq icons) (assoc :icons (vec icons)))
+   ;; 数组在装配期就规范化（定义有错当场抛）；函数留到请求时现取
+   :skills (cond (nil? skill-defs) nil
+                 (fn? skill-defs) skill-defs
+                 :else (skills/catalog skill-defs))
+   :complete complete
+   :methods (when methods
+              (into {} (map (fn [[k f]]
+                              (when-not (fn? f) (throw (ex-info ":methods 的值必须是函数" {:method k})))
+                              [(if (keyword? k) (subs (str k) 1) (str k)) f]))
+                    methods))
    :instructions instructions
    ;; 扩展是**声明**，不是运行时钩子。keyword id 统一转成 wire 里的字符串 id。
    :extensions (when extensions
@@ -163,12 +264,19 @@
   "只报**真有东西**的那几位。空的工具表还报 `tools` 是谎报能力位——客户端会照着
    去 `tools/list`，拿回一个空数组，然后不知道该怪谁。"
   [s]
-  (cond-> {}
-    (seq (:tools s)) (assoc :tools {})
-    (seq (:resources s)) (assoc :resources {})
-    (seq (:prompts s)) (assoc :prompts {})
-    ;; 空设置也必须发 `{}`：声明“我认识这个扩展”和声明设置是两件事
-    (some? (:extensions s)) (assoc :extensions (:extensions s))))
+  (let [skills? (some? (:skills s))
+        ;; 给了 :skills 就替调用方把扩展声明好（声明了扩展却不答 skills/* 才是坑）；显式写的设置优先
+        extensions (cond-> (:extensions s)
+                     (and skills? (not (contains? (:extensions s) skills/extension-id)))
+                     (assoc skills/extension-id (skills/extension-settings)))]
+    (cond-> {}
+      (seq (:tools s)) (assoc :tools {})
+      ;; Skills 扩展要求同时声明 resources（skill 文件就是资源）
+      (or (seq (:resources s)) skills?) (assoc :resources {})
+      (seq (:prompts s)) (assoc :prompts {})
+      (:complete s) (assoc :completions {})
+      ;; 空设置也必须发 `{}`：声明“我认识这个扩展”和声明设置是两件事
+      (some? extensions) (assoc :extensions extensions))))
 
 ;;; ============================================================
 ;;; cache hints
@@ -279,25 +387,54 @@
            "inputSchema" (or (:parameters t) (:input_schema t)
                              {"type" "object" "properties" {}})}
     (:output-schema t) (assoc "outputSchema" (:output-schema t))
+    ;; 显示名的取用顺序是 title → annotations.title → name；annotations 只是提示，客户端不该当真
+    (:title t) (assoc "title" (:title t))
+    (:annotations t) (assoc "annotations" (:annotations t))
+    (seq (:icons t)) (assoc "icons" (vec (:icons t)))
     (:_meta t) (assoc "_meta" (:_meta t))))
 
 (defn- resource->wire
   [r]
   (cond-> {"uri" (:uri r) "name" (or (:name r) (:uri r))}
+    (:title r) (assoc "title" (:title r))
     (:description r) (assoc "description" (:description r))
-    (:mimeType r) (assoc "mimeType" (:mimeType r))))
+    (:mimeType r) (assoc "mimeType" (:mimeType r))
+    (:annotations r) (assoc "annotations" (:annotations r))
+    (some? (:size r)) (assoc "size" (:size r))
+    (seq (:icons r)) (assoc "icons" (vec (:icons r)))
+    (:_meta r) (assoc "_meta" (:_meta r))))
 
 (defn- prompt->wire
   [p*]
   (cond-> {"name" (name (:name p*))}
+    (:title p*) (assoc "title" (:title p*))
     (:description p*) (assoc "description" (:description p*))
-    (:arguments p*) (assoc "arguments" (:arguments p*))))
+    (:arguments p*) (assoc "arguments" (:arguments p*))
+    (seq (:icons p*)) (assoc "icons" (vec (:icons p*)))
+    (:_meta p*) (assoc "_meta" (:_meta p*))))
 
 (defn- resource-template->wire
   [r]
   (cond-> {"uriTemplate" (:uri-template r) "name" (or (:name r) (:uri-template r))}
+    (:title r) (assoc "title" (:title r))
     (:description r) (assoc "description" (:description r))
-    (:mimeType r) (assoc "mimeType" (:mimeType r))))
+    (:mimeType r) (assoc "mimeType" (:mimeType r))
+    (:annotations r) (assoc "annotations" (:annotations r))
+    (seq (:icons r)) (assoc "icons" (vec (:icons r)))
+    (:_meta r) (assoc "_meta" (:_meta r))))
+
+(defn method-error
+  "扩展方法（`:methods`）的 handler 用它表示**协议错误**：`code` 是 `protocol/error-codes` 的键或整数。"
+  [code message]
+  {::error [code message]})
+
+(defn- skill-catalog
+  "这次请求用的 skill 目录：数组是装配期规范化好的；函数现取现规范化（定义有错在这里抛，按内部错误回）。"
+  [s]
+  (let [src (:skills s)]
+    (cond (nil? src) nil
+          (fn? src) (skills/catalog (src))
+          :else src)))
 
 (defn- discover-result
   "`server/discover`：**服务端 MUST 实现**。客户端靠它一次问清「你支持哪些版本、
@@ -413,8 +550,10 @@
   (let [uri (get params "uri")
         r (get (:resources-by-uri s) uri)]
     (if-not r
-      ;; 规范：资源不存在用 `-32602`（老版本的 `-32002` 已作废，不再发）
-      {::error [:invalid-params (str "未知资源: " uri)]}
+      ;; skill 文件走标准的 resources/read（扩展没有专用的读法）
+      (or (some-> (skill-catalog s) (skills/read-result uri))
+          ;; 规范：资源不存在用 `-32602`（老版本的 `-32002` 已作废，不再发）
+          {::error [:invalid-params (str "未知资源: " uri)]})
       (let [v ((:read r) uri)]
         (if (p/input-required? v)
           v
@@ -435,6 +574,41 @@
                               (:description pr) (assoc "description" (:description pr)))
           :else {"messages" v})))))
 
+(defn- complete!
+  "`completion/complete`：handler 回 `{:values […] :total n :hasMore bool}`（键可以是关键字或字符串）。
+   规范：一次最多 100 个候选，多出来的截掉并标 `hasMore`。"
+  [s params]
+  (let [v ((:complete s) {:ref (get params "ref")
+                          :argument (get params "argument")
+                          :context (get params "context")})
+        g (fn [k] (or (get v k) (get v (name k))))
+        values (mapv str (or (g :values) []))
+        capped (vec (take 100 values))]
+    {"completion" (cond-> {"values" capped}
+                    (some? (g :total)) (assoc "total" (g :total))
+                    (or (g :hasMore) (> (count values) 100)) (assoc "hasMore" true))}))
+
+(defn- skills-dispatch
+  "Skills 扩展的三个方法；没配 `:skills` ⇒ nil（落到「未知方法」）。"
+  [s method params]
+  (when (some? (:skills s))
+    (condp = method
+      skills/method-list
+      (or (skills/list-result (skill-catalog s) {:cursor (get params "cursor")})
+          {::error [:invalid-params "skills/list 的 cursor 认不出"]})
+
+      skills/method-get
+      (let [uri (get params "uri")]
+        (or (when (string? uri) (skills/get-result (skill-catalog s) uri))
+            {::error [:invalid-params (str "No skill is served at " uri)]}))
+
+      skills/method-directory-read
+      (let [uri (get params "uri")]
+        (or (when (string? uri) (skills/directory-result (skill-catalog s) uri))
+            {::error [:invalid-params (str uri " is not a directory resource")]}))
+
+      nil)))
+
 (defn- dispatch
   "方法 → 结果 map，或 `{::error [code message]}`。**不关心时代**——时代只影响
    信封（`_meta` 校验与 `resultType`），不影响每个方法做什么。"
@@ -443,13 +617,21 @@
     "server/discover"  (discover-result s)
     "tools/list"       {"tools" (mapv tool->wire (:tools s))}
     "tools/call"       (call-tool! s params)
-    "resources/list"   {"resources" (mapv resource->wire (:resources s))}
+    "resources/list"   {"resources" (into (mapv resource->wire (:resources s))
+                                           (some-> (skill-catalog s) skills/resources))}
     "resources/templates/list" {"resourceTemplates" (mapv resource-template->wire
                                                           (:resource-templates s))}
     "resources/read"   (read-resource! s params)
     "prompts/list"     {"prompts" (mapv prompt->wire (:prompts s))}
     "prompts/get"      (get-prompt! s params)
-    {::error [:method-not-found (str "未知方法: " method)]}))
+    (or (when (and (= method (p/method :completion-complete)) (:complete s))
+          (complete! s params))
+        (skills-dispatch s method params)
+        ;; 扩展方法：内建的都没接住才轮到它
+        (when-let [f (get (:methods s) method)]
+          (let [r (f params s)]
+            (if (map? r) r {::error [:internal-error (str "扩展方法 " method " 没有返回结果对象")]})))
+        {::error [:method-not-found (str "未知方法: " method)]})))
 
 ;;; ============================================================
 ;;; 信封校验
@@ -673,12 +855,16 @@
                 (p/error-response id code message)
                 r))
             (let [pv (p/protocol-version-of msg)
-                  r (dispatch s method params)]
-              (if-let [[code message] (::error r)]
-                (p/error-response id code message)
-                (p/result-response id (with-cache-hint s method params r)
-                                       {:protocol-version pv
-                                         :server-info (:info s)})))))
+                  r (dispatch s method params)
+                  ;; 规范：server MUST NOT 向客户端要它没声明的能力 —— 这一轮 input_required 作废，回 -32021
+                  missing (when (p/input-required? r)
+                            (required-capabilities r (get-in params ["_meta" p/meta-client-caps])))]
+              (cond
+                (::error r) (let [[code message] (::error r)] (p/error-response id code message))
+                (seq missing) (p/missing-capability-error id missing)
+                :else (p/result-response id (with-cache-hint s method params r)
+                                         {:protocol-version pv
+                                          :server-info (:info s)})))))
 
       :else
       ;; 没有 `_meta` 也不是 initialize：按 legacy 请求服务（我们本来就无状态）

@@ -140,7 +140,8 @@
   "散文里的占位符（如「老路径 `design/xxx.md` → `docs/xxx.md` 一一对应」），
    不是真引用。宁可漏报：占位符命名一望即知，误放行几个也比误报强。"
   [basename]
-  (boolean (re-matches #"(?i)(x{2,}|y{2,}|z{2,}|foo|bar|name|<[^>]+>|\*)\.md" basename)))
+  ;; `SKILL.md` 是 Agent Skills 的**文件格式名**（skill 目录里的那一份），不是本仓库的文档
+  (boolean (re-matches #"(?i)(x{2,}|y{2,}|z{2,}|foo|bar|name|skill|<[^>]+>|\*)\.md" basename)))
 
 (defn- md-refs
   "文件里点名的 .md：markdown 链接 [..](x.md) 与反引号 `x.md` 两种写法。

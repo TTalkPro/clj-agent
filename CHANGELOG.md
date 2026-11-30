@@ -2,6 +2,36 @@
 
 本项目版本号形如 `0.x.<git-count>`（各模块同步）。本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织。
 
+## [0.8.0] - 2026-11-30（MCP 第二轮：Skills 扩展与对照补齐）
+
+minor 走到 `0.8`：对照 MCP `2026-07-28` 规范与 TypeScript SDK `main` 补齐——Skills 扩展、
+扩展方法运行时、completion、MRTR 补齐、显示用字段直通。各模块同步 `0.8.<git-count>`。
+
+总览：`designs/mcp-skills-extension.md`、
+`designs/mcp-2026-second-pass.md`；任务 `tasks/M-07.md`～`tasks/M-12.md`。
+
+### ✨ 新增
+
+- **Skills 扩展**（`io.modelcontextprotocol/skills`，SEP-2640）：新命名空间 `im.ttalk.agent.mcp.skills`；
+  server 选项 `:skills`（`skills/list` / `skills/get` / `resources/directory/read`，skill 文件走标准 `resources/read`）；
+  client `list-skills` / `get-skill` / `load-skill` / `read-skill-file` / `read-resource-directory`，
+  带规范要求宿主做的校验（digest、size、frontmatter 逐字段、清单外文件、上限）。
+- **扩展方法运行时**：server `:methods` 与 `method-error`；client `request-method!`、`server-extension`。
+- **completion/complete**：server `:complete`、client `complete`。
+- **MRTR**：`url-elicitation-request`（URL 模式）、`request-state-codec`（HMAC-SHA256 签名的 `requestState`）。
+- **显示用字段**：Tool / Resource / ResourceTemplate / Prompt 的 `title` `annotations` `icons` `size` `_meta`，
+  `Implementation` 的 `title` `description` `websiteUrl` `icons`。
+- **client**：`:trace-context`（W3C Trace Context 进 `_meta`，SEP-414）、`:cache-max-entries`（缺省 512）。
+
+### ⚠️ 行为变化
+
+- **`-32021` 能力闸**：modern 请求的 handler 返回 `input_required` 时，若 `inputRequests` 要的能力
+  客户端没在这条请求的 `clientCapabilities` 里声明，server 现在回 `-32021`（带 `data.requiredCapabilities`），
+  不再把 `input_required` 发出去。规范本来就要求如此；从前是照发。
+- client 的 result cache 现在有条数上限（缺省 512）；`skills/list`、`skills/get`、`resources/directory/read` 进可缓存集合。
+
+---
+
 ## [0.7.0] - 2026-11-29（MCP 2026-07-28 新协议升级）
 
 minor 走到 `0.7`：**缺省协议升级到 MCP `2026-07-28`**——客户端握手改为 modern-first

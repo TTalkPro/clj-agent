@@ -35,6 +35,7 @@
    `input_required` 的结果**原样返回**（`protocol/input-required?` 可判），
    调用方要接就自己接——不替想象中的用户把 MRTR 的整套状态机写出来。"
   (:require [im.ttalk.agent.mcp.protocol :as p]
+            [im.ttalk.agent.mcp.skills :as skills]
             [im.ttalk.agent.mcp.transport :as t]
             [im.ttalk.agent.mcp.server :as srv]
             [taoensso.timbre :as log]))
@@ -103,9 +104,16 @@
   [c]
   (let [{:keys [era protocol-version]} @(:state c)
         o (:opts c)]
-    {:protocol-version (when (= :modern era) protocol-version)
-     :client-info (or (:client-info o) (p/client-info))
-     :client-capabilities (or (:capabilities o) p/default-client-capabilities)}))
+    (cond-> {:protocol-version (when (= :modern era) protocol-version)
+             :client-info (or (:client-info o) (p/client-info))
+             :client-capabilities (or (:capabilities o) p/default-client-capabilities)}
+      ;; W3C Trace Context（SEP-414）：`:trace-context` 是 map 或零参函数（每条请求现取当前 span）。
+      ;; 只放行三个标准键，别的东西不从这条路混进 `_meta`。
+      (:trace-context o)
+      (assoc :extra-meta (let [tc (:trace-context o)
+                               m (if (fn? tc) (tc) tc)]
+                           (into {} (keep (fn [k] (when-let [v (or (get m k) (get m (keyword k)))] [k (str v)])))
+                                 p/trace-meta-keys))))))
 
 (defn- send-request!
   "发一条请求并**把错误抛出来**。`version` 显式传（探测阶段还没有 era）。
@@ -303,13 +311,17 @@
 ;;; ============================================================
 
 (def ^:private cacheable-verbs
-  "规范允许缓存的六个操作。工具调用与 prompt get 不在其中。"
+  "规范允许缓存的六个操作，加上 Skills 扩展的三个。工具调用与 prompt get 不在其中。"
   #{(p/method :discover)
     (p/method :tools-list)
     (p/method :resources-list)
     (p/method :resources-templates)
     (p/method :resources-read)
-    (p/method :prompts-list)})
+    (p/method :prompts-list)
+    ;; Skills 扩展的三个结果同样带 ttlMs / cacheScope
+    (p/method :skills-list)
+    (p/method :skills-get)
+    (p/method :resources-directory-read)})
 
 (defn- normalize-cache-params
   "缓存 key 的轻量规范化：nil → {}，keyword key → wire string key。"
@@ -348,18 +360,32 @@
                (int? ttl) (pos? ttl))
       [scope ttl])))
 
+(def default-cache-max-entries
+  "result cache 的条数上限（client 的 `:cache-max-entries` 可改）。
+   TTL 由对面给，没有上限的话一个爱发长 TTL 的 server 就能让这张表一直长。"
+  512)
+
+(defn- trim-cache
+  "超过上限：先扔过期的，还超就按到期时间从早到晚扔。"
+  [m ^long limit now]
+  (if (<= (count m) limit)
+    m
+    (let [live (into {} (filter (fn [[_ e]] (> (long (:expires-at e)) (long now)))) m)]
+      (if (<= (count live) limit)
+        live
+        (into {} (take limit (sort-by (fn [[_ e]] (- (long (:expires-at e)))) live)))))))
+
 (defn- cache-write!
   "按 server 声明的 scope 落到 private/public 分区；另一个分区同 key 移除，避免 scope 翻转后旧条目遮住新条目。"
   [c private-key public-key result]
   (when-let [[scope ttl] (cache-scope-and-ttl result)]
-    (let [entry {:result result
-                 :expires-at (+ (System/currentTimeMillis) ttl)
-                 :scope scope}]
-      (if (= "public" scope)
-        (do (swap! (:cache c) dissoc private-key)
-            (swap! (:cache c) assoc public-key entry))
-        (do (swap! (:cache c) dissoc public-key)
-            (swap! (:cache c) assoc private-key entry))))))
+    (let [now (System/currentTimeMillis)
+          entry {:result result
+                 :expires-at (+ now ttl)
+                 :scope scope}
+          limit (long (or (get-in c [:opts :cache-max-entries]) default-cache-max-entries))
+          [drop-key put-key] (if (= "public" scope) [private-key public-key] [public-key private-key])]
+      (swap! (:cache c) (fn [m] (trim-cache (-> m (dissoc drop-key) (assoc put-key entry)) limit now))))))
 
 (defn- cache-read!
   "fresh 命中才返回；过期条目当场移除。"
@@ -621,3 +647,139 @@
                  (reset! handle h)
                  (swap! state assoc :accepted accepted :stream (select-keys h [:future :cancel]))
                  (assoc @state :ack ack))))))))))
+
+;;; ============================================================
+;;; 扩展
+;;; ============================================================
+
+(defn server-extension
+  "server 在 `capabilities.extensions` 里对这个扩展 id 声明的设置；没声明 ⇒ nil。
+   （能力可能是 wire 上来的字符串键，也可能是 loopback 传输直接给的关键字键，两种都认。）"
+  [c extension-id]
+  (ensure-connected! c)
+  (let [caps (server-capabilities c)
+        exts (or (get caps "extensions") (:extensions caps))]
+    (when (map? exts)
+      (let [v (get exts extension-id ::none)
+            v (if (= ::none v) (get exts (keyword extension-id) ::none) v)]
+        (when-not (= ::none v) (or v {}))))))
+
+(defn request-method!
+  "按**方法名字符串**发一条请求（扩展方法 / 厂商方法用；标准方法请走各自的函数）。
+   信封、时代、错误抛出与标准方法一致；不走 result cache。"
+  ([c method-name] (request-method! c method-name {}))
+  ([c method-name params]
+   (ensure-connected! c)
+   (send-request! c (str method-name) (or params {}) (envelope-opts c))))
+
+;;; ============================================================
+;;; completion
+;;; ============================================================
+
+(defn complete
+  "`completion/complete` → `{values […] total? hasMore?}`。
+   `ref` 是 `{\"type\" \"ref/prompt\" \"name\" …}` 或 `{\"type\" \"ref/resource\" \"uri\" …}`；
+   `argument` 是 `{\"name\" … \"value\" …}`；`context` 可选（`{\"arguments\" {…}}`，已经填好的别的参数）。"
+  ([c ref argument] (complete c ref argument nil))
+  ([c ref argument context]
+   (get (request! c :completion-complete
+                  (cond-> {"ref" ref "argument" argument}
+                    context (assoc "context" context)))
+        "completion")))
+
+;;; ============================================================
+;;; Skills 扩展（io.modelcontextprotocol/skills，SEP-2640）
+;;; ============================================================
+
+(defn skills-extension
+  "server 声明的 Skills 扩展设置（`{\"directoryRead\" …}`）；没声明 ⇒ nil。"
+  [c]
+  (server-extension c skills/extension-id))
+
+(defn- ensure-skills!
+  "规范：客户端**只在看到 server 的声明之后**才发 `skills/*`。没声明 ⇒ 本地抛，不碰网络。"
+  [c]
+  (or (skills-extension c)
+      (throw (ex-info "这个 MCP server 没有声明 Skills 扩展" {:type ::extension-not-declared
+                                                              :extension skills/extension-id}))))
+
+(defn list-skills
+  "`skills/list` → 清单项数组（翻页取全，逐项做形状校验；坏的项**丢掉并记一条 warn**，不让一项坏的毁掉整份清单）。
+   ⚠ 空的或不全的清单**不能**当作「这个 server 没有 skill」：按 URI 加载（`load-skill`）始终可用。"
+  ([c] (list-skills c {}))
+  ([c cache-opts]
+   (ensure-skills! c)
+   (into []
+         (keep (fn [e]
+                 (try (skills/validate-entry e)
+                      (catch clojure.lang.ExceptionInfo ex
+                        (if (skills/verification-failed? ex)
+                          (do (log/warn "MCP 丢弃不合规的 skill 清单项:" (get e "uri") (ex-message ex)) nil)
+                          (throw ex))))))
+         (list-all c :skills-list "skills" cache-opts))))
+
+(defn get-skill
+  "`skills/get` → 一个清单项（当前快照）；形状不合规 ⇒ 抛校验失败。不认识的 URI 是协议错误（`-32602`，照常抛）。"
+  ([c uri] (get-skill c uri {}))
+  ([c uri cache-opts]
+   (ensure-skills! c)
+   (skills/validate-entry (get (cached-request! c :skills-get {"uri" uri} cache-opts) "skill"))))
+
+(defn read-skill-file
+  "读 skill 的一个文件并核对：URI 必须在清单项的 `resources` 里，字节数与 SHA-256 都要对上
+   （`\"dynamic\"` 的项无从核对，只确认在 skill 目录之内）。→ `{:uri :bytes :text :mimeType}`（`:text` 只在文本内容时有）。
+   核对不过 ⇒ 抛（`skills/verification-failed?`）：这份内容**不能用**；恢复办法是 `get-skill` 取当前清单项再来。
+   读走 `:bypass` 不进 result cache —— 要缓存 skill 文件请缓存**核对过**的字节。"
+  [c entry uri]
+  (ensure-skills! c)
+  (when-not (or (skills/dynamic? entry)
+                (some #(= uri (get % "uri")) (get entry "resources")))
+    ;; 清单外的文件：先在本地拒掉，不为它发请求
+    (throw (skills/verification-failure :unlisted-file "这个文件不在清单里" {:uri uri})))
+  (let [r (read-resource c uri {:cache-mode :bypass})
+        content (or (first (filter #(= uri (get % "uri")) (get r "contents")))
+                    (first (get r "contents")))
+        b (skills/verify-file entry uri (skills/content-bytes content))]
+    (cond-> {:uri uri :bytes b :mimeType (get content "mimeType")}
+      (string? (get content "text")) (assoc :text (get content "text")))))
+
+(defn load-skill
+  "加载一个 skill：给 `SKILL.md` 的 URI（先 `skills/get` 取清单项）或一个已经拿到的清单项。
+   做完规范要求宿主做的几件事：上限（512 文件 / 16 MiB）、`SKILL.md` 的 digest / size、frontmatter 逐字段相等。
+   → `{:entry :uri :skill-md :frontmatter}`。**只取 `SKILL.md`**：附属文件用到再 `read-skill-file`，不预取。
+
+   opts：`:max-files` / `:max-bytes`（放宽上限）、`:parse-yaml`（换完整的 YAML 解析器）、
+   `:allow-dynamic?`（缺省 false：`\"dynamic\"` 的 skill 没有内容完整性，要显式同意才加载）。
+
+   ⚠ 这里只管**取回与核对**。规范留给宿主的策略不在本模块里：把内容标上来源 server、
+   按 (server, uri) 而不是 uri 记身份、审批与清单绑定、忽略 `allowed-tools` 这类放宽权限的 frontmatter。"
+  ([c uri-or-entry] (load-skill c uri-or-entry nil))
+  ([c uri-or-entry opts]
+   (let [entry (if (map? uri-or-entry) (skills/validate-entry uri-or-entry) (get-skill c uri-or-entry))
+         uri (get entry "uri")]
+     (when (and (skills/dynamic? entry) (not (:allow-dynamic? opts)))
+       (throw (skills/verification-failure :dynamic-not-allowed
+                                           "这个 skill 的 resources 是 \"dynamic\"（没有内容完整性），需要 :allow-dynamic? 才加载"
+                                           {:uri uri})))
+     (skills/check-limits entry opts)
+     (let [f (read-skill-file c entry uri)
+           md (or (:text f) (String. ^bytes (:bytes f) java.nio.charset.StandardCharsets/UTF_8))]
+       {:entry entry :uri uri :skill-md md
+        :frontmatter (skills/verify-frontmatter entry md opts)}))))
+
+(defn read-resource-directory
+  "`resources/directory/read` → 直接子项数组（文件与子目录；翻页取全）。
+   规范：server 没声明 `directoryRead: true` 时客户端 MUST NOT 调它 ⇒ 本地抛。
+   ⚠ 目录里列出的文件**不扩充**手上的清单：清单里没有的文件不能读，要先 `get-skill` 刷新。"
+  ([c uri] (read-resource-directory c uri {}))
+  ([c uri cache-opts]
+   (let [ext (ensure-skills! c)]
+     (when-not (true? (or (get ext "directoryRead") (:directoryRead ext)))
+       (throw (ex-info "这个 MCP server 没有声明 directoryRead" {:type ::directory-read-not-declared})))
+     (loop [cursor nil acc [] page 0]
+       (let [r (cached-request! c :resources-directory-read
+                                (cond-> {"uri" uri} cursor (assoc "cursor" cursor))
+                                cache-opts)
+             items (into acc (or (get r "resources") []))
+             nxt (get r "nextCursor")]
+         (if (or (nil? nxt) (>= (inc page) max-pages)) items (recur nxt items (inc page))))))))

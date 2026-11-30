@@ -4,7 +4,28 @@
 
 ---
 
-# 【当前轮】MCP 2026-07-28 新能力升级（2026-11-28）
+# 【当前轮】MCP 2026-07-28 第二轮：Skills 扩展与对照补齐（2026-11-30）
+
+> 起因：对照 MCP `2026-07-28` 规范与 TypeScript SDK `main`（v2），0.7 的扩展只是声明、没有运行时；
+> Skills 扩展（SEP-2640）与几项核心细节（显示字段、completion、URL 模式 elicitation、`-32021` 能力闸、
+> `requestState` 完整性、trace context、缓存上限）没有落地。
+> 设计：[designs/mcp-skills-extension.md](designs/mcp-skills-extension.md)、
+> [designs/mcp-2026-second-pass.md](designs/mcp-2026-second-pass.md)。
+> 状态：**✅ 6 项全部完成**（2026-11-30；只编码，未提交）。编号续 `M`。
+> 门禁：`clojure -M:test`（clj-agent-mcp）+ `bb check`。
+
+| 任务 | 内容 | 状态 |
+|---|---|---|
+| [M-07](tasks/M-07.md) | 扩展方法运行时：server `:methods`、client `request-method!` | ✅ |
+| [M-08](tasks/M-08.md) | Skills 扩展（SEP-2640）：`mcp.skills` + server `:skills` + client 加载与校验 | ✅ |
+| [M-09](tasks/M-09.md) | 显示用字段直通：title / annotations / icons / size / Implementation | ✅ |
+| [M-10](tasks/M-10.md) | completion/complete：server handler + client | ✅ |
+| [M-11](tasks/M-11.md) | MRTR 补齐：URL 模式 elicitation、`-32021` 能力闸、requestState 签名编解码 | ✅ |
+| [M-12](tasks/M-12.md) | trace context、客户端缓存上限、README / CHANGELOG、验收 | ✅ |
+
+---
+
+# 【上一轮】MCP 2026-07-28 新能力升级（2026-11-28）
 
 > 起因：对照 MCP `2026-07-28` 规范与 TypeScript SDK `main`，把本轮可落地的 core hardening、
 > MRTR、subscriptions、cacheable results、standard/custom headers 一次立项。

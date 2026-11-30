@@ -86,6 +86,10 @@
    :elicitation-create  "elicitation/create"
    :subscriptions-listen "subscriptions/listen"
    :subscriptions-acknowledged "notifications/subscriptions/acknowledged"
+   ;; Skills 扩展（io.modelcontextprotocol/skills，SEP-2640）
+   :skills-list         "skills/list"
+   :skills-get          "skills/get"
+   :resources-directory-read "resources/directory/read"
    ;; 以下三个 2026-07-28 起 deprecated（SEP-2577），只为连老 server 保留
    :logging-set-level   "logging/setLevel"
    :roots-list          "roots/list"
@@ -108,6 +112,15 @@
 (def meta-log-level        "io.modelcontextprotocol/logLevel")
 (def meta-subscription-id  "io.modelcontextprotocol/subscriptionId")
 (def meta-progress-token   "progressToken")
+
+;; W3C Trace Context / Baggage（SEP-414）：**不带**反向域名前缀，是 `_meta` 键规则的明文例外。
+(def meta-traceparent "traceparent")
+(def meta-tracestate  "tracestate")
+(def meta-baggage     "baggage")
+
+(def trace-meta-keys
+  "调用方可以经 client 的 `:trace-context` 带上的三个键；别的键不从这条路进 `_meta`。"
+  [meta-traceparent meta-tracestate meta-baggage])
 
 (def ui-meta-key
   "MCP Apps 扩展：工具 `_meta` 里那个 **`ui` 对象**的键。

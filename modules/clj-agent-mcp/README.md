@@ -33,6 +33,7 @@ legacy 语义继续保留；这不是一次破坏性替换。
 | `im.ttalk.agent.mcp.client` | 双时代客户端：判时代、`tools/*`、`resources/*`、`prompts/*`、翻页 |
 | `im.ttalk.agent.mcp.tools` | MCP 工具 → clj-agent 内联工具（含 MCP Apps 的 UI 资源标记） |
 | `im.ttalk.agent.mcp.server` | 服务端：`handle-message` 纯函数 + stdio 循环 |
+| `im.ttalk.agent.mcp.skills` | Skills 扩展（SEP-2640）的纯数据那一半：规范化、frontmatter、清单项、宿主侧校验 |
 
 ## 客户端
 
@@ -134,6 +135,87 @@ server 用 `:cache-hints` 声明默认、按 operation 或按 resource URI 的
 先 `check-headers`（三个标准头要与信封一致，`Mcp-Param-*` 还要与
 `x-mcp-header` 声明一致；不一致回 `-32020`）→ `handle-message`
 → 通知返回 nil 时回 202 空体。
+
+## Skills 扩展（`io.modelcontextprotocol/skills`，SEP-2640）
+
+skill 是一棵文件：`skill://<skill-path>/SKILL.md` 加若干附属文件。发现走 `skills/list` / `skills/get`，
+文件走标准的 `resources/read`。设计见 `designs/mcp-skills-extension.md`。
+
+**服务端**：给 `:skills` 就自动声明扩展与 `resources`。
+
+```clojure
+(require '[im.ttalk.agent.mcp.server :as srv])
+
+(def s
+  (srv/server
+   {:name "acme" :version "1.0"
+    :skills [{:name "refunds" :path "acme/billing/refunds"          ;; 路径最后一段必须等于 name
+              :description "处理退款申请。何时用：用户要退款。"
+              :body "# 退款\n先查订单，细则见 references/POLICY.md。"
+              :files {"references/POLICY.md" "三十天内可退。"}}]}))
+;; :skills 也可以是零参函数（每次请求现取）——给 skill 目录会变的宿主
+```
+
+**客户端**：规范要求宿主做的「取回与核对」都在这几个函数里。
+
+```clojure
+(require '[im.ttalk.agent.mcp.client :as mc]
+         '[im.ttalk.agent.mcp.skills :as skills])
+
+(when (mc/skills-extension c)                     ;; 没声明就别发 skills/*（发了会在本地抛）
+  (let [entries (mc/list-skills c)                ;; 清单：只有 frontmatter 与文件表，不取正文
+        loaded (mc/load-skill c (first entries))] ;; 用到才取 SKILL.md，并核对 digest / size / frontmatter
+    (:skill-md loaded)
+    ;; 附属文件同样用到才读；清单外的文件、对不上的字节都会抛
+    (mc/read-skill-file c (:entry loaded) "skill://acme/billing/refunds/references/POLICY.md")))
+
+(try (mc/load-skill c "skill://acme/billing/refunds/SKILL.md")   ;; 只凭 URI 也能加载
+     (catch clojure.lang.ExceptionInfo e
+       (when (skills/verification-failed? e) (:reason (ex-data e)))))
+```
+
+- 核对失败（`:digest-mismatch` `:size-mismatch` `:frontmatter-mismatch` `:unlisted-file` `:bad-entry` …）
+  **不是协议错误**：这份内容不能用，取当前清单项（`get-skill`）再来。
+- `"dynamic"` 的 skill（server 发布不了稳定摘要）没有内容完整性，要 `{:allow-dynamic? true}` 才加载。
+- frontmatter 用内置的 YAML **子集**解析器；子集之外的写法按「读不懂就不加载」处理，
+  要完整 YAML 给 `{:parse-yaml f}`。我们自己写出去的 `SKILL.md` 值都是 JSON 写法，任何解析器都读得回来。
+- **留给宿主的策略**（本模块不做）：把内容标上来源 server、按 (server, uri) 记身份、审批与清单绑定、
+  忽略 `allowed-tools` 这类放宽权限的 frontmatter。
+
+## 扩展方法、completion 与 MRTR 的几个帮手
+
+```clojure
+(srv/server
+ {:name "acme" :version "1.0" :title "Acme 工具"             ;; title / description / website-url / icons 只用于显示
+  :extensions {"com.acme/reports" {}}
+  ;; 扩展方法：内建方法优先；协议错误用 method-error
+  :methods {"reports/run" (fn [params _server]
+                            (if-let [id (get params "id")]
+                              {"ran" id}
+                              (srv/method-error :invalid-params "缺少 id")))}
+  ;; completion/complete：给了 handler 才声明 completions 能力
+  :complete (fn [{:keys [ref argument context]}] {:values ["python" "pytorch"]})})
+
+(mc/request-method! c "reports/run" {"id" 7})
+(mc/complete c {"type" "ref/prompt" "name" "code_review"} {"name" "language" "value" "py"})
+```
+
+- 工具 / 资源 / 资源模板 / 提示词定义里的 `:title` `:annotations` `:icons` `:size` `:_meta` 原样带上 wire。
+- `srv/url-elicitation-request`：URL 模式的 elicitation。**密钥与凭据必须走 URL 模式**，不许用 form 收。
+- handler 返回 `input_required` 时，server 会对照这条请求的 `clientCapabilities`：客户端没声明的能力不许要，
+  回 `-32021` 并在 `data.requiredCapabilities` 里列出缺的那几项（`elicitation: {}` 只算 form）。
+- `srv/request-state-codec`：给 `requestState` 签名（HMAC-SHA256）。它在重试里是客户端可改的，
+  影响授权或业务逻辑时必须保护：
+
+```clojure
+(let [{:keys [encode decode]} (srv/request-state-codec (System/getenv "MCP_STATE_SECRET"))]
+  (srv/input-required {:requests {"confirm" (srv/elicitation-request {"message" "确认下单?"})}
+                       :state (encode {"order" "A-17"})})
+  (decode "被改过的字符串"))   ;; => nil（不抛：当作没带状态）
+```
+
+- client 选项 `:trace-context`（map 或零参函数）把 W3C `traceparent` / `tracestate` / `baggage` 放进 `_meta`；
+  `:cache-max-entries` 给 result cache 设条数上限（缺省 512）。
 
 ## 几条要知道的
 
