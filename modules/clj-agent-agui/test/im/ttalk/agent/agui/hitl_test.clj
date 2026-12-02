@@ -174,3 +174,22 @@
     (let [af (agui-tools/agent-fn {:provider (sup/provider [{:text "ok"}])})
           a (af {:conversation-id "c1" :tools []})]
       (is (nil? (get-in a [:callbacks :on-tool-call]))))))
+
+(deftest state-settled-before-terminal-event-test
+  ;; 终态事件扇给订阅者的那一刻,run-status 必须已经是最终状态(⛔ 还是 :running)——订阅者一收到终态就起下一轮
+  ;; (测试读到流尾、前端发送队列、秒批审批卡),run-status 不拿锁读;先发事件后清 :run 时,负载下会把下一轮误判成「同线程在飞」
+  ;; (观澜 resume-test 偶发红的病根,2026-12-02)
+  (reset! executed [])
+  (let [r (hitl-runtime [(tool-call "tc1" "refund-order" {:order-id "A-1"})
+                         {:text "退款已完成"}])
+        seen (atom [])]
+    (rt/subscribe r "c1" {:on-event (fn [ev]
+                                      (when (#{:run/finished :run/paused :run/error :run/cancelled} (:type ev))
+                                        (swap! seen conj [(:type ev) (:state (rt/run-status r "c1"))])))})
+    (rt/start-run! r "c1" "给 A-1 退款")
+    (is (sup/wait-for #(= 1 (count @seen))))
+    (is (= [:run/paused :awaiting-resume] (first @seen)) "暂停:收到 :run/paused 时已经是 :awaiting-resume")
+    (is (= :started (:status (rt/resume-run! r "c1" "approved" {}))) "紧跟着续跑 ⛔ 被当成 :busy")
+    (is (sup/wait-for #(= 2 (count @seen))))
+    (is (= [:run/finished :idle] (second @seen)) "跑完:收到 :run/finished 时已经是 :idle")
+    (rt/shutdown! r)))

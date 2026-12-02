@@ -267,12 +267,18 @@
     payload))
 
 (defn- finish-run!
+  "收场：在会话锁里**先落状态、再发终态事件**。
+
+   ⚠ 次序要紧：终态事件（`:run/finished` / `:run/paused` / …）同步扇给订阅者，订阅者常常一收到就当「这一轮完了」
+   ——测试读到流尾、前端发送队列放下一条、用户秒批审批卡——立刻起下一轮。起下一轮之前 `run-status` 是**不拿锁**读
+   `:run` / `:awaiting` 的；若先发事件、后清 `:run`，这中间被调度走就会读到 `:running` ⇒ 下一轮被当成「同线程在飞」拒掉
+   （观澜 resume-test 在负载下偶发红的病根）。先落状态，被终态事件唤醒的人看到的就一定是最终状态。"
   [entry run-id em result throwable ^CompletableFuture done & [frontend-names]]
   (locking (:lock entry)
-    (let [t (terminal-type em result throwable)]
+    (let [t (terminal-type em result throwable)
+          payload (with-stop-reason (terminal-payload t result throwable frontend-names) t em)]
       (when (= :run/finished t)
         (event/ensure-text! em (str run-id "-final") (:text result)))
-      (event/finish! em t (with-stop-reason (terminal-payload t result throwable frontend-names) t em))
       (reset! (:awaiting entry)
               (when (= :run/paused t)
                 {:run-id run-id
@@ -281,7 +287,8 @@
                  :pending-tools (or (not-empty (vec (:pending-tools result)))
                                     (when (:pending-tool result) [(:pending-tool result)]))}))
       (when (= run-id (:run-id @(:run entry)))
-        (reset! (:run entry) nil))))
+        (reset! (:run entry) nil))
+      (event/finish! em t payload)))
   (.complete done true)
   nil)
 

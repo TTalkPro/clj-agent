@@ -2,7 +2,9 @@
 
 本项目版本号形如 `0.x.<git-count>`（各模块同步）。本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织。
 
-## [0.8.0] - 2026-11-30（MCP 第二轮：Skills 扩展与对照补齐）
+## [Unreleased]
+
+## [0.8.0] - 2026-12-02（MCP 第二轮：Skills 扩展与对照补齐）
 
 minor 走到 `0.8`：对照 MCP `2026-07-28` 规范与 TypeScript SDK `main` 补齐——Skills 扩展、
 扩展方法运行时、completion、MRTR 补齐、显示用字段直通。各模块同步 `0.8.<git-count>`。
@@ -29,6 +31,13 @@ minor 走到 `0.8`：对照 MCP `2026-07-28` 规范与 TypeScript SDK `main` 补
   客户端没在这条请求的 `clientCapabilities` 里声明，server 现在回 `-32021`（带 `data.requiredCapabilities`），
   不再把 `input_required` 发出去。规范本来就要求如此；从前是照发。
 - client 的 result cache 现在有条数上限（缺省 512）；`skills/list`、`skills/get`、`resources/directory/read` 进可缓存集合。
+
+### 🐛 修复
+
+- **agui runtime 收场次序**：`finish-run!` 原来在会话锁里先发终态事件（`:run/finished` / `:run/paused` / …）、后清 `:run` / 设 `:awaiting`；
+  `run-status` 不拿锁，订阅者被终态事件唤醒后立刻起下一轮（读到流尾的测试、前端发送队列、秒批审批卡）时，负载下会读到 `:running`
+  ⇒ 下一轮被当成「同线程在飞」拒掉（观澜 resume-test 偶发红）。改成**先落状态、再发终态事件**；
+  判据 `hitl-test/state-settled-before-terminal-event-test`。
 
 ---
 
