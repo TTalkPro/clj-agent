@@ -15,8 +15,9 @@ clj-agent/
 │   ├── clj-agent-provider/  # 各厂商适配器(实现协议),依赖 core
 │   ├── clj-agent-mcp/       # (可选)MCP 协议两侧(client + server),只依赖 http
 │   ├── clj-agent-agui/      # (可选)Agent Runtime 后台机制 + AG-UI 协议,依赖 core + client + mcp
+│   ├── clj-agent-a2a/       # (可选)A2A 1.0 协议(任务 / 存储与执行器 adapter / 端点纯函数 / 客户端),依赖 core + client + http
 │   ├── clj-agent-tools/     # (可选)编码类 agent 工具(文件 / 补丁 / exec / web_fetch),依赖 core + http
-│   ├── clj-agent-server/    # (可选)AG-UI 与 MCP 的 HTTP 服务端,纯 Ring 处理器;依赖 agui + mcp + http + ring-core
+│   ├── clj-agent-server/    # (可选)AG-UI、MCP 与 A2A 的 HTTP 服务端,纯 Ring 处理器;依赖 agui + mcp + a2a + http + ring-core
 │   └── clj-agent-server-jetty/ # (可选)clj-agent-server 的缺省 adapter:Jetty 12 宿主
 ├── bb.edn                   # 开发任务(bb test / bb jar / bb release …)
 ├── build.clj                # 三模块统一构建发布(tools.build)
@@ -115,6 +116,14 @@ deprecated。所以这不是升级而是重写——原来那份 legacy 实现�
 
 **依赖**: `clj-http`; cheshire, timbre
 (设计与判据见 `docs/mcp-module-design.md`)
+
+---
+
+### 1.75 clj-agent-a2a — A2A 1.0 协议(可选)
+
+**职责**: Agent2Agent 协议 1.0 的服务端与客户端。HTTP 服务端只出与框架无关的纯函数(`im.ttalk.agent.a2a.endpoint`),Ring 路由在 `clj-agent-server` 的 `im.ttalk.agent.server.a2a`;客户端走 clj-http transport 契约;存储(`im.ttalk.agent.a2a.store`,内存 / `im.ttalk.agent.a2a.store.sqlite`)与执行器(`im.ttalk.agent.a2a.executor`,fn / `im.ttalk.agent.a2a.executor.agent`)都是 adapter。详见 [clj-agent-a2a/README.md](clj-agent-a2a/README.md)、`designs/a2a-module.md`。
+
+**依赖**: clj-agent-core、clj-agent-client、clj-http、cheshire、timbre
 
 ---
 

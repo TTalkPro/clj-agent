@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+### ✨ 新增
+
+- **A2A 1.0**（新模块 `im.ttalk/clj-agent-a2a`，`im.ttalk.agent.a2a.*`；`designs/a2a-module.md`，任务 `tasks/A-01.md`～`tasks/A-06.md`）：
+  1.0 数据模型、11 个操作、JSON-RPC 与 HTTP+JSON 两种绑定、SSE 流式与重订阅、ListTasks、推送通知（SSRF 闸）、
+  名片 `supportedInterfaces` / 扩展名片 / ETag / JWS 签名、`A2A-Version` / `A2A-Extensions` 协商、多租户与调用者隔离、
+  执行器只回 Message（临时任务）。四处 adapter：HTTP 服务端（`endpoint` 纯函数 + clj-agent-server 的
+  `im.ttalk.agent.server.a2a`，跑在 Jetty / http-kit / Undertow）、HTTP 客户端（`:http-transport`）、存储（`TaskStore`：
+  内存 / 按需加载的 SQLite，任务跨重启存活）、执行器（`Executor`：fn / clj-agent 工具循环 / 自定义）；
+  远端 agent ⇒ 内联工具 `a2a.tools/remote-agent-tool`。
+
 ## [0.8.0] - 2026-12-02（MCP 第二轮：Skills 扩展与对照补齐）
 
 minor 走到 `0.8`：对照 MCP `2026-07-28` 规范与 TypeScript SDK `main` 补齐——Skills 扩展、

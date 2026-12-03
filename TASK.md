@@ -4,7 +4,27 @@
 
 ---
 
-# 【当前轮】MCP 2026-07-28 第二轮：Skills 扩展与对照补齐（2026-11-30）
+# 【当前轮】A2A 1.0：新模块 clj-agent-a2a（2026-12-03）
+
+> 起因：用户要求 A2A 能力进 clj-agent（原在 Keelson 的 `clj-a2a`，不带 Keelson 的依赖与约定），
+> HTTP 服务端 / 客户端照 MCP 走 adapter，存储与执行器同样走 adapter。2026-06-03 删掉的旧 `clj-agent-a2a`
+> （0.3 之前的写法）不捡回，按 1.0 重写。
+> 设计：[designs/a2a-module.md](designs/a2a-module.md)。
+> 状态：**✅ 6 项全部完成**（2026-12-03；只编码，未提交）。编号前缀 `A`。
+> 门禁：`bb test a2a`（58 tests / 342 assertions）+ `bb test server`（117 tests / 1141 assertions，含 A2A 的 Jetty / http-kit 端到端）+ `bb check`。
+
+| 任务 | 内容 | 状态 |
+|---|---|---|
+| [A-01](tasks/A-01.md) | 协议核心：types / convert / errors / jsonrpc / card / card-sign | ✅ |
+| [A-02](tasks/A-02.md) | 存储 adapter：TaskStore + 内存 + SQLite（任务跨重启存活） | ✅ |
+| [A-03](tasks/A-03.md) | 执行器 adapter + 任务 + server + 11 个操作 | ✅ |
+| [A-04](tasks/A-04.md) | HTTP 服务端 adapter：endpoint 纯函数 + clj-agent-server 的 `server.a2a` | ✅ |
+| [A-05](tasks/A-05.md) | HTTP 客户端 adapter：client（`:http-transport`）+ 远端 agent 工具 | ✅ |
+| [A-06](tasks/A-06.md) | clj-agent 执行器 adapter、登记、文档 | ✅ |
+
+---
+
+# 【上一轮】MCP 2026-07-28 第二轮：Skills 扩展与对照补齐（2026-11-30）
 
 > 起因：对照 MCP `2026-07-28` 规范与 TypeScript SDK `main`（v2），0.7 的扩展只是声明、没有运行时；
 > Skills 扩展（SEP-2640）与几项核心细节（显示字段、completion、URL 模式 elicitation、`-32021` 能力闸、
@@ -25,7 +45,7 @@
 
 ---
 
-# 【上一轮】MCP 2026-07-28 新能力升级（2026-11-28）
+# 【上上轮】MCP 2026-07-28 新能力升级（2026-11-28）
 
 > 起因：对照 MCP `2026-07-28` 规范与 TypeScript SDK `main`，把本轮可落地的 core hardening、
 > MRTR、subscriptions、cacheable results、standard/custom headers 一次立项。

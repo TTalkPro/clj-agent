@@ -6,6 +6,7 @@
           "modules/clj-agent-provider/src"
           "modules/clj-agent-mcp/src"
           "modules/clj-agent-agui/src"
+          "modules/clj-agent-a2a/src"
           "modules/clj-agent-tools/src"
           "modules/clj-agent-server/src"
           "modules/clj-agent-server-jetty/src"]
@@ -38,6 +39,7 @@
                                "modules/clj-agent-core/test"
                                "modules/clj-agent-mcp/test"
                                "modules/clj-agent-agui/test"
+                               "modules/clj-agent-a2a/test"
                                "modules/clj-agent-tools/test"
                                "modules/clj-agent-server/test"
                                "modules/clj-agent-server-jetty/test"]

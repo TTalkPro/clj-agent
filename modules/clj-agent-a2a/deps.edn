@@ -1,0 +1,32 @@
+{:paths ["src"]
+
+ :mvn/repos {"central" {:url "https://repo1.maven.org/maven2/"}
+             "clojars" {:url "https://repo.clojars.org/"}}
+
+ ;; A2A 1.0（Agent2Agent）协议：数据模型 / 任务 / 11 个操作 / 与框架无关的 HTTP 端点 / 客户端（designs/a2a-module.md）。
+ ;; 三处 adapter：HTTP 服务端 = Ring 路由在 clj-agent-server（本模块只出纯函数 endpoint/*）；
+ ;; HTTP 客户端 = clj-http 的 transport 契约（JDK / Apache / Netty）；存储 = TaskStore（内存 / 按需加载的 SQLite）；
+ ;; 执行器 = Executor（普通 fn / clj-agent 工具循环 / 自定义）。
+ :deps {org.clojure/clojure {:mvn/version "1.12.6"}
+
+        ;; HTTP 传输（clj-http 自身零依赖；designs/http-module.md）：客户端与推送投递
+        im.ttalk/clj-http {:local/root "../clj-http"}
+
+        ;; 内部依赖 —— core / client：clj-agent 执行器 adapter（executor.agent 跑 react 循环）；
+        ;; client 顺带给 SQLite adapter 传递 next.jdbc / sqlite-jdbc（同 clj-agent-agui 的 thread-store.sqlite）
+        im.ttalk/clj-agent-core {:local/root "../clj-agent-core"}
+        im.ttalk/clj-agent-client {:local/root "../clj-agent-client"}
+
+        ;; JSON
+        cheshire/cheshire {:mvn/version "5.12.0"}
+
+        ;; 日志
+        com.taoensso/timbre {:mvn/version "6.3.0"}}
+
+ ;; **零 web 依赖**（design-principles §2）：Ring / Jetty 只在 clj-agent-server / clj-agent-server-jetty。
+ :aliases
+ {:dev {:extra-paths ["dev" "test"]}
+
+  :test {:extra-paths ["test"]
+         :extra-deps {lambdaisland/kaocha {:mvn/version "1.85.1342"}}
+         :main-opts ["-m" "kaocha.runner"]}}}

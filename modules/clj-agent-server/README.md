@@ -4,7 +4,7 @@ AG-UI 与 MCP 的 HTTP 服务端。**服务端协议就是 [Ring SPEC](https://g
 Ring 处理器 / 中间件（请求 map → 响应 map；流式正文用 `ring.core.protocols/StreamableResponseBody`），不认识任何具体服务端。
 缺省 adapter 是 [`clj-agent-server-jetty`](../clj-agent-server-jetty/README.md)（Jetty 12）；换 http-kit / Undertow 见下文「换服务端」。
 
-依赖：ring-core（SPEC 的数据约定与协议，没有服务端）、cheshire、`im.ttalk/clj-http`（SSE 拼帧）、clj-agent-agui、clj-agent-mcp。
+依赖：ring-core（SPEC 的数据约定与协议，没有服务端）、cheshire、`im.ttalk/clj-http`（SSE 拼帧）、clj-agent-agui、clj-agent-mcp、clj-agent-a2a。
 设计与取舍：`designs/server-module.md`。AG-UI 部分移植自 Keelson 的 clj-agui-server，通用部分移植自 clj-net-server。
 
 ## 用法
@@ -97,6 +97,21 @@ Ring 处理器（Origin / CORS / 访问守卫仍在外层），单路由退路�
 错误 400）；`GET` / 其他 405；`OPTIONS` 预检；**Origin 缺省拒**（规范要求防 DNS rebinding）；请求体上限 `:max-body-bytes`。
 协议本身在 clj-agent-mcp（`handle-message` / `check-headers`）。
 
+## A2A 端点
+
+`(a2a-http/routes srv opts)` / `(a2a-http/handler srv opts)`：`GET /.well-known/agent-card.json`（ETag / 304）、
+`POST /a2a`（JSON-RPC，含批量；流式方法回 SSE）、`/a2a/rest/...`（HTTP+JSON）。协议在 clj-agent-a2a
+（`im.ttalk.agent.a2a.endpoint` 的纯函数）；Origin / CORS 同 MCP 端点（缺省拒带 Origin 的请求，服务端到服务端调用放行）。
+设计见 [designs/a2a-module.md](../../designs/a2a-module.md)。
+
+```clojure
+(require '[im.ttalk.agent.a2a.server :as a2a]
+         '[im.ttalk.agent.server.a2a :as a2a-http])
+(def srv (a2a/server {:card {:name "echo" :description "回声" :url "http://127.0.0.1:8080/a2a"}
+                      :executor (fn [_ctx] [:ok "hi"])}))
+(a2a-http/routes srv {})
+```
+
 ## 命名空间
 
 | ns | 内容 |
@@ -109,4 +124,5 @@ Ring 处理器（Origin / CORS / 访问守卫仍在外层），单路由退路�
 | `im.ttalk.agent.server.agui` | AG-UI 路由（`routes` / `handler`） |
 | `im.ttalk.agent.server.agui.{host,http,input,replay,resume,thread-store}` | 运行期（泵、帧环、心跳）/ CORS 与错误出口 / 输入校验 / `/connect` 帧环 / 续跑判定 / 线程存储六槽 |
 | `im.ttalk.agent.server.mcp` | MCP Streamable HTTP 端点 |
+| `im.ttalk.agent.server.a2a` | A2A 1.0 端点（JSON-RPC / HTTP+JSON / 名片 / SSE） |
 | `im.ttalk.agent.server.adapter.{http-kit,undertow}` | 不实现 SPEC 流式正文的 adapter 的垫片 |

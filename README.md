@@ -147,8 +147,9 @@ graph LR
 | `clj-agent-provider` | `im.ttalk/clj-agent-provider` | 厂商适配器（OpenAI/Anthropic/Gemini 等），实现协议，依赖 core + http |
 | `clj-agent-mcp` | `im.ttalk/clj-agent-mcp` | MCP 客户端 + 服务器（Streamable HTTP / stdio） |
 | `clj-agent-agui` | `im.ttalk/clj-agent-agui` | AG-UI 协议 + run/HTTP 解耦后台机制，依赖 core + client + mcp |
+| `clj-agent-a2a` | `im.ttalk/clj-agent-a2a` | A2A 1.0 协议（任务 / 存储与执行器 adapter / 端点 / 客户端），依赖 core + client + http |
 | `clj-agent-tools` | `im.ttalk/clj-agent-tools` | 编码工具集（files/edit/apply_patch/exec/web_fetch） |
-| `clj-agent-server` | `im.ttalk/clj-agent-server` | AG-UI + MCP HTTP 端点（Ring handler） |
+| `clj-agent-server` | `im.ttalk/clj-agent-server` | AG-UI + MCP + A2A HTTP 端点（Ring handler） |
 | `clj-agent-server-jetty` | `im.ttalk/clj-agent-server-jetty` | server 的 Jetty 12 宿主适配 |
 
 模块间依赖（core 先行，按此顺序构建/发布）：
@@ -162,8 +163,9 @@ clj-agent/
 │   ├── clj-agent-provider/     # 厂商适配器，依赖 core + http
 │   ├── clj-agent-mcp/          # MCP client + server，依赖 http
 │   ├── clj-agent-agui/         # AG-UI 后台机制，依赖 core + client + mcp + http
+│   ├── clj-agent-a2a/          # A2A 1.0，依赖 core + client + http
 │   ├── clj-agent-tools/        # 编码工具集，依赖 core + http
-│   ├── clj-agent-server/       # Ring handler（AG-UI + MCP 端点）
+│   ├── clj-agent-server/       # Ring handler（AG-UI + MCP + A2A 端点）
 │   └── clj-agent-server-jetty/ # Jetty 12 宿主适配
 ├── examples/              # 使用示例
 ├── docs/                  # 设计文档（索引见 docs/README.md；design-principles.md = 项目级硬约束，先读它）

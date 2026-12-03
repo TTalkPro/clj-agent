@@ -3,7 +3,7 @@
  :mvn/repos {"central" {:url "https://repo1.maven.org/maven2/"}
              "clojars" {:url "https://repo.clojars.org/"}}
 
- ;; AG-UI 与 MCP 的 HTTP 服务端（designs/server-module.md）。**服务端协议就是 Ring SPEC**：本模块全是 Ring 处理器 / 中间件，
+ ;; AG-UI、MCP 与 A2A 的 HTTP 服务端（designs/server-module.md、designs/a2a-module.md）。**服务端协议就是 Ring SPEC**：本模块全是 Ring 处理器 / 中间件，
  ;; 不认识任何具体服务端。缺省宿主在 clj-agent-server-jetty；换 http-kit / Undertow 见 im.ttalk.agent.server.adapter.*。
  :deps {org.clojure/clojure {:mvn/version "1.12.6"}
 
@@ -15,7 +15,9 @@
         ;; 内部依赖：SSE 拼帧 / AG-UI runtime（连带 core / client / mcp）/ MCP 服务端纯函数
         im.ttalk/clj-http {:local/root "../clj-http"}
         im.ttalk/clj-agent-agui {:local/root "../clj-agent-agui"}
-        im.ttalk/clj-agent-mcp {:local/root "../clj-agent-mcp"}}
+        im.ttalk/clj-agent-mcp {:local/root "../clj-agent-mcp"}
+        ;; A2A 的端点纯函数（im.ttalk.agent.a2a.endpoint）——本模块只做 Ring 那一层
+        im.ttalk/clj-agent-a2a {:local/root "../clj-agent-a2a"}}
 
  :aliases
  {:dev {:extra-paths ["dev" "test"]}

@@ -88,6 +88,12 @@
     :dir "modules/clj-agent-agui"
     :override-libs ['im.ttalk/clj-agent-core 'im.ttalk/clj-agent-client 'im.ttalk/clj-agent-mcp 'im.ttalk/clj-http]
     :description "clj-agent AGUI - Agent runtime backend (run registry / event stream / AG-UI codec)"}
+   ;; A2A 1.0（designs/a2a-module.md）：协议 + 与框架无关的端点 + 客户端；Ring 路由在 server 模块
+   {:key :a2a
+    :lib 'im.ttalk/clj-agent-a2a
+    :dir "modules/clj-agent-a2a"
+    :override-libs ['im.ttalk/clj-agent-core 'im.ttalk/clj-agent-client 'im.ttalk/clj-http]
+    :description "clj-agent A2A - Agent2Agent protocol 1.0 (tasks / store & executor adapters / framework-neutral endpoint / client)"}
    {:key :tools
     :lib 'im.ttalk/clj-agent-tools
     :dir "modules/clj-agent-tools"
@@ -98,12 +104,12 @@
    {:key :server
     :lib 'im.ttalk/clj-agent-server
     :dir "modules/clj-agent-server"
-    :override-libs ['im.ttalk/clj-http 'im.ttalk/clj-agent-core 'im.ttalk/clj-agent-client 'im.ttalk/clj-agent-mcp 'im.ttalk/clj-agent-agui]
-    :description "clj-agent Server - AG-UI and MCP HTTP endpoints as Ring handlers (routing / guard / SSE / adapter shims)"}
+    :override-libs ['im.ttalk/clj-http 'im.ttalk/clj-agent-core 'im.ttalk/clj-agent-client 'im.ttalk/clj-agent-mcp 'im.ttalk/clj-agent-agui 'im.ttalk/clj-agent-a2a]
+    :description "clj-agent Server - AG-UI, MCP and A2A HTTP endpoints as Ring handlers (routing / guard / SSE / adapter shims)"}
    {:key :server-jetty
     :lib 'im.ttalk/clj-agent-server-jetty
     :dir "modules/clj-agent-server-jetty"
-    :override-libs ['im.ttalk/clj-agent-server 'im.ttalk/clj-http 'im.ttalk/clj-agent-core 'im.ttalk/clj-agent-client 'im.ttalk/clj-agent-mcp 'im.ttalk/clj-agent-agui]
+    :override-libs ['im.ttalk/clj-agent-server 'im.ttalk/clj-http 'im.ttalk/clj-agent-core 'im.ttalk/clj-agent-client 'im.ttalk/clj-agent-mcp 'im.ttalk/clj-agent-agui 'im.ttalk/clj-agent-a2a]
     :description "clj-agent Server Jetty - default Jetty 12 adapter/host for clj-agent-server"}])
 
 (def ^:private class-dir "target/classes")

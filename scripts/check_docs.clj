@@ -98,6 +98,7 @@
    "modules/clj-agent-agui/README.md"
    "modules/clj-agent-tools/README.md"
    "modules/clj-agent-mcp/README.md"
+   "modules/clj-agent-a2a/README.md"
    "modules/clj-http/README.md"
    "modules/clj-http-apache/README.md"
    "modules/clj-http-netty/README.md"
