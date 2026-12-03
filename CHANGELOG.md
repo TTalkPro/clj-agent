@@ -13,6 +13,9 @@
   `im.ttalk.agent.server.a2a`，跑在 Jetty / http-kit / Undertow）、HTTP 客户端（`:http-transport`）、存储（`TaskStore`：
   内存 / 按需加载的 SQLite，任务跨重启存活）、执行器（`Executor`：fn / clj-agent 工具循环 / 自定义）；
   远端 agent ⇒ 内联工具 `a2a.tools/remote-agent-tool`。
+- **A2A 审批挂起跨进程续跑**：`executor.agent` 的挂起快照改存 clj-agent 的 PauseStore（选项 `:pause-store`，
+  缺省进程内）；配 `sqlite-pause-store` + A2A 的 SQLite 任务存储，进程重启后带 taskId 回 approve / reject 照样续跑；
+  环境类失败的挂起（`:env-retry`）也认。英文 API 文档 `docs/en/api/a2a.md`。
 
 ## [0.8.0] - 2026-12-02（MCP 第二轮：Skills 扩展与对照补齐）
 

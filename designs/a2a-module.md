@@ -75,7 +75,10 @@ clj-agent-server ──► clj-agent-a2a ──► clj-http（客户端 / 推送
 对端断开）⇒ `task/abandon!` 丢弃临时任务并中断执行器线程。
 
 `executor.agent/executor`：`react/invoke` 跑工具循环；contextId = 会话 ID（挂 memory filter 时多轮接上）；`:paused` ⇒
-`[:input-required 说明]`、loop-state 存在执行器闭包里（进程内），客户端带 taskId 回 approve / reject ⇒ `react/resume`；
+`[:input-required 说明]`，快照（`pause/snapshot`）存进 clj-agent 的 PauseStore（`:pause-store`，key `a2a-task:<taskId>`，
+缺省进程内），客户端带 taskId 回 approve / reject ⇒ 读快照 `react/resume`（审批：:approved / :rejected；
+`:env-retry`：:retry / :proceed），不再挂起就清快照。配 `sqlite-pause-store` + A2A 的 SQLite 任务存储即跨进程续跑；
+invoke 缺省 `:pause-transcript? true`，新进程的 ChatMemory 为空时由快照回填历史。
 `:reply :message` ⇒ 只回 Message；`:stream? true` ⇒ token 分块追加到产物、结束时整体替换。
 
 ## 6. HTTP 服务端 adapter

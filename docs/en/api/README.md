@@ -16,7 +16,8 @@ cljdoc build exposes the same namespaces in its **API** tab.
 | [Provider](provider.md) | `im.ttalk/clj-agent-provider` | Configure OpenAI, Anthropic, Gemini, Ollama, DashScope, or compatible endpoints |
 | [AG-UI](agui.md) | `im.ttalk/clj-agent-agui` | Run agents detached from HTTP requests and emit reconnectable events |
 | [MCP](mcp.md) | `im.ttalk/clj-agent-mcp` | Connect to MCP servers or expose agent tools through MCP |
-| [Server](server.md) | `im.ttalk/clj-agent-server` | Serve AG-UI/MCP endpoints as Ring handlers or host them on Jetty |
+| [A2A](a2a.md) | `im.ttalk/clj-agent-a2a` | Expose an agent over Agent2Agent 1.0 or call remote A2A agents |
+| [Server](server.md) | `im.ttalk/clj-agent-server` | Serve AG-UI/MCP/A2A endpoints as Ring handlers or host them on Jetty |
 | [Tools and HTTP](tools-and-http.md) | `im.ttalk/clj-agent-tools`, `im.ttalk/clj-http` | Give agents workspace/file capabilities or make standalone HTTP calls |
 
 ## Recommended reading order
@@ -24,8 +25,8 @@ cljdoc build exposes the same namespaces in its **API** tab.
 1. [Core API](core.md): understand `deftool`, `ChatModel`, and `build-chat-client`.
 2. [Client API](client.md): use SimpleAgent unless you need explicit loop control.
 3. [Provider API](provider.md): choose and configure the provider adapter.
-4. Optional integration APIs: [AG-UI](agui.md), [MCP](mcp.md), and
-   [Server](server.md).
+4. Optional integration APIs: [AG-UI](agui.md), [MCP](mcp.md), [A2A](a2a.md),
+   and [Server](server.md).
 
 ## Public surface policy
 

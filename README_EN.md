@@ -101,6 +101,7 @@ The English documentation map follows a module-oriented structure:
 | [Provider API](docs/en/api/provider.md) | Provider factories and supported adapters |
 | [AG-UI API](docs/en/api/agui.md) | Detached runs and reconnectable event streams |
 | [MCP API](docs/en/api/mcp.md) | MCP clients, servers, transports, tools |
+| [A2A API](docs/en/api/a2a.md) | Agent2Agent 1.0 server, client, store and executor adapters |
 | [Server API](docs/en/api/server.md) | Ring routes, SSE, security, Jetty host |
 | [Tools and HTTP](docs/en/api/tools-and-http.md) | Workspace tools and standalone HTTP client |
 | [Design documents](docs/README.md) | Design records and implementation notes |

@@ -10,7 +10,7 @@ response bodies; it does not depend on a particular HTTP server implementation.
 ## Route assembly
 
 Namespaces: `im.ttalk.agent.server.agui`, `im.ttalk.agent.server.mcp`,
-`im.ttalk.agent.server.routing`
+`im.ttalk.agent.server.a2a`, `im.ttalk.agent.server.routing`
 
 ```clojure
 (require '[im.ttalk.agent.server.agui :as agui]
@@ -44,6 +44,31 @@ These thread endpoints require a configured `:thread-store`. The handler returns
 
 MCP over Streamable HTTP uses `POST {prefix}`; route support is provided by
 `im.ttalk.agent.server.mcp`.
+
+A2A 1.0 routes come from `im.ttalk.agent.server.a2a`, which hosts the pure
+functions of `im.ttalk.agent.a2a.endpoint` (see [A2A API](a2a.md)):
+
+```clojure
+(require '[im.ttalk.agent.a2a.server :as a2a]
+         '[im.ttalk.agent.server.a2a :as a2a-http])
+
+(def a2a-server (a2a/server {:card {:name "echo" :description "Echo agent"
+                                    :url "http://127.0.0.1:3000/a2a"}
+                             :executor (fn [_ctx] [:ok "hi"])}))
+(a2a-http/routes a2a-server {})
+```
+
+```text
+GET    /.well-known/agent-card.json   Agent Card (ETag / 304)
+POST   /a2a                           JSON-RPC (batches; streaming methods answer with SSE)
+*      /a2a/rest/...                  HTTP+JSON binding
+```
+
+Paths are configurable (`:card-path`, `:jsonrpc-path`, `:rest-path`; `nil` turns a
+binding off). Other options: `:heartbeat-ms`, `:max-body-bytes`, and the same
+Origin policy as the MCP endpoint (`:origin-allowed`, `:credentials?`,
+`:allow-headers`): requests with a disallowed Origin get 403, server-to-server
+calls without an Origin pass.
 
 ## Host and security
 

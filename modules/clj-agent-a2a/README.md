@@ -63,6 +63,19 @@ client 顺带传递 SQLite adapter 要的 next.jdbc）、cheshire、timbre。**�
 ;; 选项 :reply :message（纯问答，只回 Message）、:stream? true（token 分块进产物）
 ```
 
+跨进程续跑：挂起快照存进 clj-agent 的 PauseStore（缺省进程内）。配 SQLite 的 PauseStore 和 SQLite 任务存储，
+进程重启后带 taskId 回 approve / reject 照样续跑（环境类失败的挂起：approve ⇒ 重跑，其他 ⇒ 把错误交给模型）：
+
+```clojure
+(require '[im.ttalk.agent.pause :as pause]
+         '[im.ttalk.agent.a2a.store.sqlite :as a2a-sqlite])
+
+(a2a/server {:card card
+             :store (a2a-sqlite/sqlite-store "agent.db")
+             :executor (a2a-agent/executor cc {:memory-store mem
+                                               :pause-store (pause/sqlite-pause-store "agent.db")})})
+```
+
 ### 存储
 
 任务对象每次变化整条写穿存储；终态 / 空闲的任务对象会退休，之后读存储、按需重建；记录停在 SUBMITTED / WORKING 而对象已不在

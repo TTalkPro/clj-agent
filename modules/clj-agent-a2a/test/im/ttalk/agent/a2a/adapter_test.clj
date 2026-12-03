@@ -162,3 +162,94 @@
   (is (= :rejected (agent-exec/default-decision (c/text-message :user "no way"))))
   (is (= :approved (agent-exec/default-decision {"parts" [{"data" {"approve" true}}]})))
   (is (= :rejected (agent-exec/default-decision {"parts" [{"data" {"approve" false}} {"text" "yes"}]}))))
+
+;; ── clj-agent 执行器：:stream? true ──────────────────
+
+(defn- streaming-model
+  "假流式模型：逐个吐 tokens；tool-first? 时第一轮先要求调工具（不吐 token），第二轮再流式作答；
+   silent? 时一个 token 都不吐，只在最终响应里给文本。"
+  [tokens & {:keys [tool-first? silent?]}]
+  (let [calls (atom 0)]
+    {:stream-fn (fn [_messages _opts on-token]
+                  (let [n (swap! calls inc)]
+                    (cond
+                      (and tool-first? (= 1 n))
+                      (response/make-response :text nil :tool-calls [{:id "t1" :name "get-weather" :args {:city "杭州"}}])
+                      silent? (response/make-response :text (apply str tokens))
+                      :else (do (doseq [tk tokens] (on-token {:token tk}))
+                                (response/make-response :text (apply str tokens))))))}))
+
+(defn- streaming-server [model]
+  (let [cc (chat-client/build-chat-client {:chat-model model :tools [#'get-weather]})]
+    (server/server {:card {:name "Streamer" :description "Streams tokens" :url "http://localhost/a2a"}
+                    :executor (agent-exec/executor cc {:stream? true})})))
+
+(defn- drain [st]
+  (loop [acc []]
+    (let [r (ops/stream-next st 2000)]
+      (case r
+        :done acc
+        :timeout (throw (ex-info "stream timeout" {:acc acc}))
+        (recur (conj acc (second r)))))))
+
+(defn- artifact-events [evs] (keep #(get % "artifactUpdate") evs))
+(defn- part-texts [art] (mapv #(get % "text") (get art "parts")))
+
+(deftest agent-executor-streams-tokens-into-artifact
+  (let [s (streaming-server (streaming-model ["杭州" "，" "晴"]))]
+    (try
+      (let [evs (drain (:stream (ops/call s :send-streaming-message {"message" (c/text-message :user "天气")})))
+            arts (artifact-events evs)
+            [first-chunk & more-chunks] (butlast arts)
+            final (last arts)]
+        (testing "提交时的 Task 起头，终态收尾"
+          (is (contains? (first evs) "task"))
+          (is (= "TASK_STATE_COMPLETED" (get-in (last evs) ["statusUpdate" "status" "state"]))))
+        (testing "每个 token 一块：第一块新建产物，之后 append，都不是 lastChunk"
+          (is (= 3 (count (butlast arts))))
+          (is (= [["杭州"] ["，"] ["晴"]] (mapv #(part-texts (get % "artifact")) (butlast arts))))
+          (is (not (contains? first-chunk "append")))
+          (is (every? #(true? (get % "append")) more-chunks))
+          (is (not-any? #(contains? % "lastChunk") (butlast arts))))
+        (testing "最后一块以完整文本整体替换并标 lastChunk，同一个 artifactId"
+          (is (= ["杭州，晴"] (part-texts (get final "artifact"))))
+          (is (not (contains? final "append")))
+          (is (true? (get final "lastChunk")))
+          (is (apply = (map #(get-in % ["artifact" "artifactId"]) arts))))
+        (testing "任务里只留一个完整产物"
+          (let [id (get-in (first evs) ["task" "id"])
+                t (:ok (ops/call s :get-task {"id" id}))]
+            (is (= 1 (count (get t "artifacts"))))
+            (is (= ["杭州，晴"] (part-texts (first (get t "artifacts"))))))))
+      (finally (server/close! s)))))
+
+(deftest agent-executor-streaming-blocking-send
+  (let [s (streaming-server (streaming-model ["a" "b" "c"]))]
+    (try
+      (let [t (get-in (ops/call s :send-message {"message" (c/text-message :user "hi")}) [:ok "task"])]
+        (is (= "TASK_STATE_COMPLETED" (get-in t ["status" "state"])))
+        (is (= 1 (count (get t "artifacts"))))
+        (is (= ["abc"] (part-texts (first (get t "artifacts"))))))
+      (finally (server/close! s)))))
+
+(deftest agent-executor-streaming-after-tool-call
+  (testing "第一轮调工具（不吐 token），第二轮流式作答：产物里只有最终回答"
+    (let [s (streaming-server (streaming-model ["晴" "，22℃"] :tool-first? true))]
+      (try
+        (let [evs (drain (:stream (ops/call s :send-streaming-message {"message" (c/text-message :user "杭州天气")})))
+              arts (artifact-events evs)]
+          (is (= "TASK_STATE_COMPLETED" (get-in (last evs) ["statusUpdate" "status" "state"])))
+          (is (= [["晴"] ["，22℃"] ["晴，22℃"]] (mapv #(part-texts (get % "artifact")) arts)))
+          (is (true? (get (last arts) "lastChunk"))))
+        (finally (server/close! s))))))
+
+(deftest agent-executor-streaming-without-tokens
+  (testing "模型一个 token 都没流：退回普通结果，一个完整产物"
+    (let [s (streaming-server (streaming-model ["直接回答"] :silent? true))]
+      (try
+        (let [evs (drain (:stream (ops/call s :send-streaming-message {"message" (c/text-message :user "hi")})))
+              arts (artifact-events evs)]
+          (is (= 1 (count arts)))
+          (is (= ["直接回答"] (part-texts (get (first arts) "artifact"))))
+          (is (= "TASK_STATE_COMPLETED" (get-in (last evs) ["statusUpdate" "status" "state"]))))
+        (finally (server/close! s))))))

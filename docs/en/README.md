@@ -15,7 +15,8 @@ English root README: [`README_EN.md`](../../README_EN.md) · 中文: [`README.md
 | [Provider API](api/provider.md) | Provider factory, supported providers, options |
 | [AG-UI API](api/agui.md) | Detached runs, event streams, and AG-UI integration |
 | [MCP API](api/mcp.md) | MCP clients, servers, transports, and tool bridging |
-| [HTTP server API](api/server.md) | Ring handlers, routes, SSE, and Jetty hosting |
+| [A2A API](api/a2a.md) | Agent2Agent 1.0 server, client, store and executor adapters |
+| [HTTP server API](api/server.md) | Ring handlers (AG-UI, MCP, A2A), routes, SSE, and Jetty hosting |
 | [Tool and HTTP utilities](api/tools-and-http.md) | Workspace tools and the standalone HTTP client |
 | [Design documents](../README.md) | Implementation notes and design history (currently Chinese) |
 

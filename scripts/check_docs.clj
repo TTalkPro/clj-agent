@@ -90,6 +90,7 @@
    "docs/en/api/provider.md"
    "docs/en/api/agui.md"
    "docs/en/api/mcp.md"
+   "docs/en/api/a2a.md"
    "docs/en/api/server.md"
    "docs/en/api/tools-and-http.md"
    "modules/clj-agent-core/README.md"
