@@ -232,8 +232,37 @@
   (run-modules! opts "install" install*)
   opts)
 
+(defn- stale-artifact-reason
+  "deploy 只上传、不构建，上传的就是 target/ 里现成的东西——而 deps-deploy 的坐标
+   取自 **pom 内容**而非 jar 文件名。pom 若是上次构建的遗留（版本 ≠ 当前 version），
+   东西就会被推到**旧版本路径**上，Clojars 回 403「redeploying non-snapshots」，
+   被当成「已在远端跳过」——实际当前版本根本没发出去（2026-12-03 a2a 首发时踩到：
+   11 个模块全是 0.8.463 的旧 pom 被判「跳过」，a2a 连 target/ 都没有直接失败，
+   而 0.8.465 一个都没上 Clojars）。故上传前逐项校验，不合格就不碰网络。
+   须在 b/set-project-root! 指向模块目录后调用（路径随 *project-root* 解析）。"
+  [m]
+  (let [pom (str (b/pom-path {:class-dir class-dir
+                              :lib (:lib m)
+                              :version version}))
+        jar (str (b/resolve-path (jar-file m)))]
+    (cond
+      (not (.exists (io/file pom)))
+      (format "缺 pom（%s）——该模块尚未在当前提交构建" pom)
+
+      (not= version (:version (dd/coordinates-from-pom (slurp pom))))
+      (format "pom 仍是 %s 的遗留（当前 %s）——拿它上传会把东西推到旧版本路径"
+              (:version (dd/coordinates-from-pom (slurp pom))) version)
+
+      (not (.exists (io/file jar)))
+      (format "缺 jar（%s）" jar)
+
+      :else nil)))
+
 (defn deploy
   "推 Clojars。deps-deploy 不认 *project-root*，故路径显式 resolve 成含模块前缀的形式。
+
+   **不构建**：上传的是 target/ 里的现成产物，所以发布前必须先跑 release（或 jar）。
+   pom 缺失 / 版本与当前不一致 / jar 缺失的模块在本地直接判失败，不碰网络。
 
    单个模块失败不阻断其余模块，跑完再汇总：
    - Clojars 403「redeploying non-snapshots is not allowed」说明该模块当前版本
@@ -243,18 +272,23 @@
   (let [targets (select opts)
         ok (atom [])
         skipped (atom [])
-        failed (atom [])]
+        failed (atom [])
+        unbuilt (atom false)]
     (doseq [m targets]
       (println (format "[deploy] %s %s" (:lib m) version))
       (try
         (b/set-project-root! (:dir m))
-        (dd/deploy (merge {:installer :remote
-                           :artifact (str (b/resolve-path (jar-file m)))
-                           :pom-file (str (b/pom-path {:class-dir class-dir
-                                                       :lib (:lib m)
-                                                       :version version}))}
-                          (dissoc opts :module)))
-        (swap! ok conj (:lib m))
+        (if-let [reason (stale-artifact-reason m)]
+          (do (println (format "✗ %s 不上传：%s" (:lib m) reason))
+              (reset! unbuilt true)
+              (swap! failed conj [(:lib m) (ex-info reason {:lib (:lib m)})]))
+          (do (dd/deploy (merge {:installer :remote
+                                 :artifact (str (b/resolve-path (jar-file m)))
+                                 :pom-file (str (b/pom-path {:class-dir class-dir
+                                                             :lib (:lib m)
+                                                             :version version}))}
+                                (dissoc opts :module)))
+              (swap! ok conj (:lib m))))
         (catch Exception e
           (if (str/includes? (or (ex-message e) "")
                              "redeploying non-snapshots is not allowed")
@@ -272,6 +306,8 @@
         (println (format "↷ 已在远端跳过：%s" (str/join " " @skipped))))
       (println (format "✗ 失败：%s"
                        (str/join " " (map first @failed))))
+      (when @unbuilt
+        (println "  ↑ 产物缺失 / 版本陈旧：deploy 不构建，先 `bb release`（或 `bb jar <模块>`）再 deploy"))
       (throw (ex-info (format "%d/%d 个模块 deploy 失败"
                               (count @failed) (count targets))
                       {:failed (map first @failed) :deployed @ok :skipped @skipped})))
