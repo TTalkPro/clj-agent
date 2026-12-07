@@ -46,6 +46,8 @@ core 由此对「记忆 / 循环」零感知（onion-filter 设计验收标准�
 | `im.ttalk.agent.filter.compaction` | 摘要式上下文压缩（微压缩 → 摘要 → 丢最老；超长恢复重发；缺省不改写 store） |
 | `im.ttalk.agent.filter.dead-loop` | 死循环临时提醒（经 react 的 `:notes` 挂点，不落库） |
 | `im.ttalk.agent.subagent.tools` | 子代理异步工具组 spawn/send/wait/list/interrupt（数量与深度上限） |
+| `im.ttalk.agent.decision` | DecisionModel：是非 / 单选 / 打分题带概率一次回答；重排、文档筛选、选工具索引、评审 + 自我修正（§8） |
+| `im.ttalk.agent.parallel` | 并行分支 + 选取策略（all / first-n / first-matching / at-least / succeeded-within / with-timeout）（§9） |
 
 设计文档：`docs/agent-loop-concurrency-design.md`（§9 工具批次 MapReduce、§11 暂停
 持久化、§12 timeline）、`docs/hitl-timeline-design.md`、`docs/filter-chain-design.md`、
@@ -107,6 +109,27 @@ core 由此对「记忆 / 循环」零感知（onion-filter 设计验收标准�
 
 顺带：有界平台池是给**真正干活**的工具封顶用的。delegate 这类只阻塞等网络的工具，
 占一根平台线程停几秒到几分钟，本就不该走有界池。
+
+## DecisionModel、并行选取（借鉴 Spring AI 2.1）
+
+**DecisionModel**：
+
+```clojure
+(require '[im.ttalk.agent.decision :as d])
+
+(def dm (d/chat-decision-model cheap-model))             ;; :mode :json（自报概率，未校准）/ :logprobs / :auto
+(d/ask dm [(d/yes-no :safe "这段回复安全吗？" :threshold 0.8)
+           (d/choice :lang "用的哪种语言？" ["中文" "英文"])
+           (d/score :quality "回复质量" 5)]
+       {:context reply-text})
+(d/rerank dm "北京天气" docs :top-k 3)
+(d/filter-documents dm docs d/injection-criterion)
+```
+
+**并行选取**：`(par/run-parallel thunks (par/first-n 1))`；子 agent 扇出用 `fanout-tool` 的 `:select`，
+委派的上下文用 `:context-mode :forked` + `:parent-memory`（见 `im.ttalk.agent.subagent.delegate`）。
+
+**工具调用上限**：缺省开——每工具 40 / 合计 150，超限告诉模型；`create-agent` / `chat` 的 `:tool-call-limits` 给 map 覆盖、`false` 关闭。
 
 ## Agent 层契约（易踩）
 

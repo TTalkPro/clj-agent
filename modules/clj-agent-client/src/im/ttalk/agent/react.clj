@@ -679,11 +679,76 @@
       (into (mapv msg/normalize t) msgs))
     msgs))
 
+(def default-tool-call-limits
+  "每回合工具调用上限的缺省值（SA-04，同 Spring AI 2.1）：每个工具 40 次、合计 150 次；
+   超限时 `:tell`（不执行，把「已达上限」作为结果交给模型，让它收尾）。"
+  {:per-tool 40 :total 150 :mode :tell})
+
+(defn- normalize-limits
+  "`:tool-call-limits` 选项 → 归一化的上限 map。缺省开（同 Spring AI 2.1）：nil / `true` = 缺省值
+   （每工具 40 / 合计 150 / `:tell`）；`false` = 不设限；map 与缺省值合并。
+   `:tools {\"名字\" n}` 给个别工具单独的上限。"
+  [x]
+  (cond
+    (or (nil? x) (true? x)) default-tool-call-limits
+    (map? x) (merge default-tool-call-limits x)
+    :else nil))
+
+(defn- limit-note [tc {:keys [per-tool total]} per]
+  (str "已拒绝执行：工具 " (:name tc) " 本回合的调用次数已达上限（每个工具 " (or per per-tool)
+       " 次 / 合计 " total " 次）。请用已有结果完成回答，或向用户说明还缺什么。"))
+
+(defn over-limit-calls
+  "这一批里会超出上限的调用（按批内顺序）。`records` 是本回合已做过的调用（含被拒的），
+   `limits` 是归一化上限。返回 `[[tc 该工具的上限] …]`。"
+  [limits records calls]
+  (let [{:keys [per-tool total tools]} limits
+        per-of (fn [nm] (or (get tools nm) (get tools (keyword nm)) per-tool))]
+    (loop [cs (seq calls)
+           counts (frequencies (map #(name (:name %)) records))
+           n (count records)
+           over []]
+      (if-let [tc (first cs)]
+        (let [nm (str (:name tc))
+              c (inc (get counts nm 0))
+              n (inc n)
+              per (per-of nm)
+              hit? (or (and per (> c per)) (and total (> n total)))]
+          (recur (next cs) (assoc counts nm c) n (cond-> over hit? (conj [tc per]))))
+        over))))
+
+(defn- limit-gate
+  "工具调用上限（SA-04）：没设 → 原 gate；有超限调用 →
+   - `:mode :throw`：抛 `{:reason :tool-call-limit-exceeded}`（同 max-iterations 的抛法）；
+   - `:mode :tell`（缺省）：超限的那几个不执行，结果是「已达上限」的说明，其余照常。"
+  [limits-opt records calls gate]
+  (if-let [limits (normalize-limits limits-opt)]
+    (let [over (over-limit-calls limits records calls)]
+      (cond
+        (empty? over) gate
+
+        (= :throw (:mode limits))
+        (throw (ex-info "工具调用次数超过每回合上限（tool-call-limits）"
+                        {:reason :tool-call-limit-exceeded
+                         :limits (select-keys limits [:per-tool :total :tools])
+                         :over (mapv (comp :name first) over)
+                         :tool-call-count (count records)
+                         :tool-calls-made records}))
+
+        :else
+        (let [notes (into {} (map (fn [[tc per]] [(:id tc) (limit-note tc limits per)])) over)]
+          (fn [tc]
+            (if-let [note (get notes (:id tc))]
+              {:reject :tool-call-limit :text note}
+              (if gate (gate tc) :proceed))))))
+    gate))
+
 (defn- loop-policy
-  "工具循环的策略位：`:on-env-error`（缺省值随入口不同）+ `:pause-transcript?`。"
+  "工具循环的策略位：`:on-env-error`（缺省值随入口不同）+ `:pause-transcript?` + `:tool-call-limits`。"
   [opts default-env]
   {:on-env-error (or (:on-env-error opts) default-env)
-   :pause-transcript? (boolean (:pause-transcript? opts))})
+   :pause-transcript? (boolean (:pause-transcript? opts))
+   :tool-call-limits (:tool-call-limits opts)})
 
 (defn- response->assistant-message
   "把带 tool-calls 的响应还原成中立 assistant 消息。
@@ -826,8 +891,9 @@
                   (let [tctx (dissoc context :loop/notes)
                         calls (response/response-tool-calls response)
                         usage (response/response-usage response)]
-                  (when (:on-event callbacks)
-                    (let [total (swap! usage* add-usage usage)]
+                  ;; 用量跨轮累计**恒做**（SA-04：结果上带 `:usage` 合计），事件只在有 :on-event 时发
+                  (let [total (swap! usage* add-usage usage)]
+                    (when (:on-event callbacks)
                       (emit-event! callbacks :llm/finished
                                    (cond-> {:index index
                                             :elapsed-ms (- (System/currentTimeMillis) t0)
@@ -902,7 +968,8 @@
                                          :tool-calls-made @records*}))
 
                         :else
-                        (let [batch-opts {:gate cached-gate
+                        (let [cached-gate (limit-gate (:tool-call-limits policy) @records* calls cached-gate)
+                              batch-opts {:gate cached-gate
                                           :tool-context tctx
                                           :records @records*
                                           :on-tool-result on-tool-result
@@ -1007,6 +1074,13 @@
                  (:stopped-by result) (assoc :stopped-by (:stopped-by result))
                  t (assoc :error (or (.getMessage t) (str (class t)))))))
 
+(defn- with-usage
+  "结果带上本回合各轮 LLM 调用的 usage 合计（SA-04）；一轮都没报 usage 就不带。"
+  [result callbacks]
+  (if-let [u (some-> (::usage callbacks) deref)]
+    (if (map? result) (assoc result :usage u) result)
+    result))
+
 (defn- invoke*
   "invoke / invoke-async 的**唯一**实现；两者只差一个 `run`（跑法）。
 
@@ -1057,7 +1131,7 @@
                       (when (and ephemeral? store (= :completed (:status result)))
                         (memory/mem-clear store conv-id))
                       (emit-turn-finished! callbacks t0 result nil)
-                      result)))
+                      (with-usage result callbacks))))
       (fn [t]
         (when (and ephemeral? store) (memory/mem-clear store conv-id))
         (emit-turn-finished! callbacks t0 nil t)
@@ -1243,7 +1317,7 @@
     (emit-event! callbacks :turn/started {:resumed? true})
     (flt/fcatch
       (flt/fmap (turn-chain {:resume? true :messages nil :context tctx})
-                (fn [result] (emit-turn-finished! callbacks t0 result nil) result))
+                (fn [result] (emit-turn-finished! callbacks t0 result nil) (with-usage result callbacks)))
       (fn [t] (emit-turn-finished! callbacks t0 nil t) (throw t)))))
 
 (defn resume

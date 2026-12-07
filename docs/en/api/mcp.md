@@ -66,3 +66,17 @@ Namespace: `im.ttalk.agent.mcp.tools`
 
 MCP tools become ordinary inline tools from the agent loop's perspective, while
 retaining annotations needed for approval and UI integration.
+
+### Server pool
+
+| Function | Purpose |
+|---|---|
+| `server-pool` | Pool of servers with `:cooldown-ms` (default 30 s) and `:client-scope` (`:shared`, `:per-call`, or `(fn [spec] client)`) |
+| `refresh!` / `pool-tools` | Connect servers that are new or past their cool-down; return the tools of reachable servers |
+| `available?` / `available-tool-names` | Whether a pooled tool is usable now. Tools outside the pool always count as available |
+| `pool-status` / `close-pool!` | Inspect servers; close shared clients |
+
+When a call fails at the transport level (not a JSON-RPC error), its server is put
+on cool-down. During the cool-down its tools fail fast without touching the network.
+Pair the pool with core's `tool-availability-filter`, and those tools drop out of the
+tool list for the current round instead of failing the request.

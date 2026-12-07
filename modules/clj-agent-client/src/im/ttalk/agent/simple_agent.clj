@@ -117,6 +117,9 @@
    - :reject-note   (fn [{:keys [tool args call-id reason cancelled? expired?]}] 文本|nil)
                     （可选）：resume 时人拒绝 / 取消交给模型的那句，nil 回落「已拒绝执行[：理由]」
    - :max-iterations 最大工具循环次数（默认 10）
+   - :tool-call-limits 每回合工具调用上限（缺省开 = 每个工具 40 次 / 合计 150 次、超限告诉模型；
+                    `false` 关闭）：`true` = 缺省值；或 `{:per-tool n :total n :mode :tell|:throw :tools {\"名字\" n}}`，
+                    见 `react/default-tool-call-limits`（chat / resume 的 opts 里同名键覆盖它）
    - :tool-context   装配期塞进 ToolContext 的种子 map（可选，见返回值注释）
    - :on-pause      (fn [{:keys [pending-tool reason]}])（可选）：**配置即启用
                     pause/resume**——声明 `deftool {:sensitive true}` 的工具在执行
@@ -193,7 +196,8 @@
                                                   (approval/session-cache)))
                           (:breaker a) (assoc :breaker-atom (approval/denial-breaker (:breaker a)))))
      :settings        (select-keys opts [:system-prompt :max-iterations :on-env-error :on-pause
-                                         :reject-note :pause-transcript? :chat-options])}))
+                                         :reject-note :pause-transcript? :chat-options
+                                         :tool-call-limits])}))
 
 ;;; ============================================================
 ;;; 内部辅助
@@ -358,6 +362,8 @@
         (cond-> {:status :completed
                  :text (get-in result [:response :text])
                  :tool-calls-made (:tool-calls-made result)}
+          (:usage result) (assoc :usage (:usage result))
+          (response/refusal? (:response result)) (assoc :refusal? true)
           (:stopped-by result) (assoc :stopped-by (:stopped-by result)
                                       :stop-reason (:stop-reason result))))
 
@@ -472,7 +478,7 @@
    `:on-token` / `:cancel-token`，`chat-async` 没补，`resume-prep` 连 opts 位都没有。
    于是异步入口不能流式也不能取消，HITL 第二段（审批后的续跑，往往正是最终答案）
    两样都没有。加键时往这里加，别再各补各的。"
-  [:on-token :cancel-token :chat-options])
+  [:on-token :cancel-token :chat-options :tool-call-limits])
 
 (defn- passthrough
   "把 `loop-passthrough-keys` 里**实际出现**的键并进 loop opts（nil 不覆盖）。"
@@ -489,6 +495,8 @@
     (cond-> (passthrough loop-opts opts)
       (:pause-transcript? st) (assoc :pause-transcript? true)
       (:reject-note st)       (assoc :reject-note (:reject-note st))
+      (and (some? (:tool-call-limits st)) (not (contains? opts :tool-call-limits)))
+      (assoc :tool-call-limits (:tool-call-limits st))
       (seq co)                (assoc :chat-options co))))
 
 (defn- build-invoke-opts

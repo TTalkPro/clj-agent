@@ -327,6 +327,10 @@ OpenAI 兼容线的写法由 `:thinking-style` 选，缺省按 provider 预设�
   显式 `:enable-thinking` 压过档位；`thinking_budget` 等原生私有字段走 `:extra-parameters`（并入 `parameters`）。
   流式的 `reasoning_content` 增量照 OpenAI 流的口径单独发 `:reasoning-token`。
 
+> **流式暂定工具调用增量**（SA-05）：OpenAI 兼容流与 Anthropic 流在工具参数增量处另发
+> `{:tool-call-deltas [{:index :id :name :args-delta}] :partial? true}`——只给界面预览，
+> 从不被当成调用、不进记忆，也不算「已交付」（不影响首个 token 前才重试）；最终调用以累积结果为准。
+
 ### 多模态输入（图片 / PDF / 音频）
 
 中立消息的 `:content` 除字符串外，还可以是**内容部件向量**（`im.ttalk.agent.model.content`），

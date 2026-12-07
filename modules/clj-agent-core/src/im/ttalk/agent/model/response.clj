@@ -23,7 +23,8 @@
    (resp/response-text r)        ; => \"你好\"
    (resp/has-tool-calls? r)      ; => true
    (resp/response-tool-calls r)  ; => [{:id \"1\" ...}]"
-  (:require [clojure.string :as str]))
+  (:require [clojure.string :as str]
+            [im.ttalk.agent.model.error :as err]))
 
 (set! *warn-on-reflection* true)
 
@@ -315,17 +316,22 @@
      :finish-reason \"stop\")"
   [& {:keys [text reasoning tool-calls usage finish-reason
              id model provider raw-response replay-blocks]}]
-  (->ChatResponse
-    text
-    reasoning
-    tool-calls
-    (normalize-usage usage)
-    (normalize-finish-reason finish-reason)
-    id
-    model
-    provider
-    raw-response
-    replay-blocks))
+  (cond->
+   (->ChatResponse
+     text
+     reasoning
+     tool-calls
+     (normalize-usage usage)
+     (normalize-finish-reason finish-reason)
+     id
+     model
+     provider
+     raw-response
+     replay-blocks)
+    ;; 厂商原样的收尾原因（SA-03）：归一化会把 "end_turn" / "stop_sequence" 折成同一个 :stop，
+    ;; 排障与计费对账要原词。挂在 record 的扩展键上，不动定位构造器的参数个数。
+    (some? finish-reason)
+    (assoc :raw-finish-reason (if (keyword? finish-reason) (name finish-reason) (str finish-reason)))))
 
 ;;; ============================================================
 ;;; 谓词函数
@@ -444,3 +450,96 @@
           (pause-turn? resp)
           (not (has-tool-calls? resp))
           (seq (:data (response-replay-blocks resp)))))))
+
+;;; ============================================================
+;;; 收尾原因大类（SA-03，对标 Spring AI 2.1 FinishReasonCategory）
+;;; ============================================================
+
+(def finish-categories
+  "归一化收尾原因 → provider 无关的大类：
+   - `:completed`   正常说完（:stop）
+   - `:truncated`   被截断（:max-tokens / :context-window-exceeded）
+   - `:tool-call`   要调工具（:tool-use）
+   - `:filtered`    被安全策略拦下（:content-filter / :refusal）
+   - `:other`       其余已知原因（:pause / :error / :unknown）
+   - `:unspecified` provider 没给"
+  {:stop :completed
+   :max-tokens :truncated
+   :context-window-exceeded :truncated
+   :tool-use :tool-call
+   :content-filter :filtered
+   :refusal :filtered
+   :pause :other
+   :error :other
+   :unknown :other})
+
+(defn finish-category
+  "收尾原因的大类（见 `finish-categories`）。参数是响应或（归一化前后的）收尾原因本身。
+   原始词经 `response-raw-finish-reason` 取。"
+  [resp-or-reason]
+  (let [r (if (or (keyword? resp-or-reason) (string? resp-or-reason) (nil? resp-or-reason))
+            (normalize-finish-reason resp-or-reason)
+            (response-finish-reason resp-or-reason))]
+    (if (nil? r) :unspecified (get finish-categories r :other))))
+
+(defn response-raw-finish-reason
+  "厂商原样的收尾原因字符串（\"end_turn\" / \"length\" / \"sensitive\" …）；没有则 nil。"
+  [resp]
+  (:raw-finish-reason resp))
+
+(defn truncated? "被截断（长度 / 窗口）。" [resp] (= :truncated (finish-category resp)))
+
+;;; ============================================================
+;;; 拒答（SA-03，对标 Spring AI 2.1 guardrail refusal）
+;;; ============================================================
+
+(defn mark-refusal
+  "把一条响应标成**拒答**：`:refusal? true`，收尾原因置 :refusal（原词保留）。
+   opts：`:by`（谁拦的，如 :safeguard / :provider）、`:reason`（给宿主看的原因）。
+
+   标成拒答的响应：收尾闸门 / 结构化输出校验不重试它（重试只会再拒一次），
+   `cacheable?` 为 false（缓存不该存它）。"
+  ([resp] (mark-refusal resp nil))
+  ([resp {:keys [by reason]}]
+   (cond-> (assoc resp :refusal? true :finish-reason :refusal)
+     by (assoc :refusal/by by)
+     reason (assoc :refusal/reason reason))))
+
+(defn refusal?
+  "这条响应是不是拒答：被 `mark-refusal` 标过（护栏拦截），或 provider 的收尾原因
+   落在 `:filtered` 大类（安全过滤 / 模型拒答）。nil 安全。"
+  [resp]
+  (boolean (and resp
+                (or (true? (:refusal? resp))
+                    (and (response? resp) (= :filtered (finish-category resp)))))))
+
+(defn refusal-by
+  "谁拦下的：`mark-refusal` 给的 `:by`；provider 侧过滤为 :provider；不是拒答为 nil。"
+  [resp]
+  (when (refusal? resp) (or (:refusal/by resp) :provider)))
+
+(defn cacheable?
+  "给响应缓存用的判据：拒答、截断、空补全都不存（下次同样的请求应当重新问）。
+   clj-agent 自己不带响应缓存；宿主做缓存时用它挡。"
+  [resp]
+  (and (response? resp)
+       (not (refusal? resp))
+       (not (truncated? resp))
+       (not (empty-completion? resp))))
+
+(defn throw-if-filtered!
+  "拒答 / 被过滤的响应 → 抛「内容被拦」异常（护栏拦的抛 `:guardrail-refusal-error`，
+   provider 过滤的抛 `:content-filtered-error`，两者 `err/content-filtered?` 都认）；
+   否则原样返回响应。给「被拦就该当错误处理」的调用方（批处理、结构化抽取）用。"
+  [resp]
+  (if (refusal? resp)
+    (let [guard? (and (some? (:refusal/by resp)) (not= :provider (:refusal/by resp)))]
+      (throw (err/content-filtered-ex (if guard? :guardrail :provider)
+                                      (or (:refusal/reason resp)
+                                          (str "内容被拦（" (or (response-raw-finish-reason resp)
+                                                              (name (or (response-finish-reason resp) :refusal)))
+                                               "）"))
+                                      {:response resp
+                                       :provider (response-provider resp)
+                                       :code (when guard? (:refusal/by resp))})))
+    resp))

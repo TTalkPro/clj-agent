@@ -90,6 +90,7 @@
                         :tools [#'t1 #'t2]
                         :filters [memory-filter retry-filter logging-filter]})"
   (:require [clojure.string]
+            [im.ttalk.agent.model.error :as err]
             [im.ttalk.agent.model.message :as msg]
             [im.ttalk.agent.model.request :as req]
             [im.ttalk.agent.model.response :as resp]))
@@ -496,10 +497,16 @@
    resume 天然安全：`:resume?` 进入时 `:messages` 为 nil，无文本可查即放行
    （延续暂停的 turn，入口消息早在首次进入时查过了）。
 
+   **拒答标记（SA-03）**：命中时的回复经 `resp/mark-refusal` 标成拒答
+   （`:finish-reason :refusal`、`:refusal? true`、`:refusal/by :safeguard`）——下游收尾闸门 /
+   结构化输出校验据此不重试，`resp/cacheable?` 据此不缓存。
+
    参数:
    - sensitive-words: 敏感词集合/序列
-   - :failure-response 命中时的回复文本（缺省「抱歉，我无法回应该内容。」）"
-  [sensitive-words & {:keys [failure-response]
+   - :failure-response 命中时的回复文本（缺省「抱歉，我无法回应该内容。」）
+   - :throw?           命中时改为抛 `:guardrail-refusal-error`（`err/content-filtered?` 认）
+                       而不是回一条拒答（缺省 false）"
+  [sensitive-words & {:keys [failure-response throw?]
                       :or {failure-response "抱歉，我无法回应该内容。"}}]
   (let [words (->> sensitive-words
                    (map (comp clojure.string/lower-case str))
@@ -513,13 +520,38 @@
                              clojure.string/lower-case)
                    hit (when (seq text)
                          (first (filter #(clojure.string/includes? text %) words)))]
+               (when (and hit throw?)
+                 (throw (err/content-filtered-ex :guardrail failure-response
+                                                 {:code :safeguard})))
                (if hit
                  {:status :completed
-                  :response (resp/make-response :text failure-response)
+                  :response (resp/mark-refusal (resp/make-response :text failure-response)
+                                               {:by :safeguard})
                   :tool-context (:context req)
                   :tool-calls-made []
                   :blocked-by :safeguard}      ;; 观察用；调用方可据此计数/告警
                  (chain req)))))))
+
+;;; ============================================================
+;;; 内置 filter: 工具可用性（:chat，SA-08）
+;;; ============================================================
+
+(defn tool-availability-filter
+  "每次 LLM 调用前，把**暂时不可用**的工具从这一轮的 `:tools` 里拿掉（不删注册、不改历史）。
+
+   available?：`(fn [工具名字符串] -> bool)`。典型：MCP 连接池里冷却中的 server 的工具
+   （`im.ttalk.agent.mcp.tools/available?`）——server 挂了，它的工具这一段时间不给模型看，
+   请求照常进行，而不是每次都撞超时。谓词抛异常 → 按可用处理（不因观察失败砍工具）。"
+  [available?]
+  (create-filter :tool-availability
+   :chat (fn [req chain]
+           (let [tools (req-option req :tools)]
+             (if (seq tools)
+               (chain (with-option req :tools
+                        (filterv #(try (boolean (available? (str (:name %))))
+                                       (catch Throwable _ true))
+                                 tools)))
+               (chain req))))))
 
 ;;; ============================================================
 ;;; 内置 filter: RE2 重读（:turn）
@@ -641,8 +673,15 @@
                      (step [attempt req]
                        (fbind (chain req)
                               (fn [result]
-                                (if (not= :completed (:status result))
+                                (cond
+                                  (not= :completed (:status result))
                                   result                    ;; 暂停/取消/错误：透传
+
+                                  ;; 拒答（护栏拦截 / provider 过滤）不问闸门：重试只会再拒一次（SA-03）
+                                  (resp/refusal? (:response result))
+                                  result
+
+                                  :else
                                   (let [[k payload] (verdict result attempt)]
                                     (case k
                                       :accept result

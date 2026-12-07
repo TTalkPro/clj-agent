@@ -56,7 +56,10 @@
                           {:choices [{:delta {} :finish_reason "tool_calls"}]}])
           resp (stream/build-response state)
           tc (first (get-in resp [:choices 0 :message :tool_calls]))]
-      (is (empty? toks))                                  ;; 工具调用不下发 token
+      ;; 工具调用不下发正文 token，只发暂定的工具调用增量（SA-05）
+      (is (empty? (keep :token toks)))
+      (is (every? :partial? toks))
+      (is (= "{\"city\":\"BJ\"}" (apply str (mapcat #(map :args-delta (:tool-call-deltas %)) toks))))
       (is (= "call_1" (:id tc)))
       (is (= "get_weather" (get-in tc [:function :name])))
       (is (= "{\"city\":\"BJ\"}" (get-in tc [:function :arguments])))

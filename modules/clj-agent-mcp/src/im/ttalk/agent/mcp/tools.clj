@@ -139,3 +139,160 @@
   "把 MCP 工具并进一份 agent 配置的 `:tools`。**一层包装，不是配置项**。"
   [spec servers]
   (update spec :tools into (connect-servers servers)))
+
+;;; ============================================================
+;;; 连接池：不可达冷却 + 客户端作用域（SA-08，对标 Spring AI 2.1 MCP client）
+;;; ============================================================
+;;
+;; `connect-servers` 只在装配期连一次：起服务时挂了的跳过，**运行中**挂了的那个 server
+;; 每次调用都要再等一遍超时。池子补上运行期这一半：
+;;
+;; - **冷却**：调用时连不上（传输层失败——不是 server 回的 JSON-RPC 错误）⇒ 该 server 标成
+;;   不可达 `:cooldown-ms`（缺省 30 秒）；冷却期内它的工具**直接快速失败**，不再碰网络，
+;;   `available?` / `available-tool-names` 也不再列它——配 core 的
+;;   `flt/tool-availability-filter`，这些工具就从这一轮发给模型的工具列表里拿掉，请求照常进行。
+;;   冷却过了，下一次调用 / `refresh!` 再试。
+;; - **客户端作用域** `:client-scope`：`:shared`（缺省，每个 server 一个长连接客户端）、
+;;   `:per-call`（每次工具调用新建、连、调、关——给按请求鉴权 / 无状态网关）、
+;;   或 `(fn [spec] -> client)`（自定义：每次调用取一个，生命周期归它管）。
+
+(defn- pool-key [spec] (or (:server-id spec) (server-hash spec)))
+
+(defn- transport-failure?
+  "连不上（传输层）⇒ true；server 回了 JSON-RPC 错误 ⇒ 它是活的 ⇒ false。"
+  [t]
+  (not (mc/mcp-error? t)))
+
+(defn server-pool
+  "MCP 连接池（不连接；`refresh!` / `pool-tools` 时才连）。
+
+   opts：`:cooldown-ms`（缺省 30000）、`:client-scope`（`:shared` 缺省 / `:per-call` / `(fn [spec] client)`）、
+   `:clock`（`(fn [] 毫秒)`，测试用）。"
+  [servers & {:keys [cooldown-ms client-scope clock]
+              :or {cooldown-ms 30000 client-scope :shared}}]
+  {:order (mapv pool-key servers)
+   :entries (atom (into {} (map (fn [s] [(pool-key s) {:spec s}])) servers))
+   :cooldown-ms cooldown-ms
+   :client-scope client-scope
+   :clock (or clock #(System/currentTimeMillis))})
+
+(defn- now [pool] ((:clock pool)))
+
+(defn- cooling? [pool entry]
+  (when-let [u (:down-until entry)] (< (now pool) u)))
+
+(defn- mark-down! [pool k ^Throwable t]
+  (let [until (+ (now pool) (:cooldown-ms pool))]
+    (log/warn "MCP server 不可达，冷却" (quot (:cooldown-ms pool) 1000) "秒:" k (.getMessage t))
+    (swap! (:entries pool) update k
+           (fn [e] (when-let [c (:client e)] (try (mc/close! c) (catch Throwable _ nil)))
+             (assoc e :down-until until :error (.getMessage t) :client nil)))))
+
+(defn- mark-up! [pool k]
+  (swap! (:entries pool) update k dissoc :down-until :error))
+
+(defn- fresh-client [spec]
+  (let [c (mc/client spec)]
+    (try (mc/connect! c) c
+         (catch Throwable t
+           (try (mc/close! c) (catch Throwable _ nil))
+           (throw t)))))
+
+(defn- with-client
+  "按作用域拿客户端跑 f。"
+  [pool k f]
+  (let [scope (:client-scope pool)
+        spec (get-in @(:entries pool) [k :spec])]
+    (cond
+      (= :per-call scope)
+      (let [c (fresh-client spec)]
+        (try (f c) (finally (try (mc/close! c) (catch Throwable _ nil)))))
+
+      (fn? scope) (f (doto (scope spec) mc/ensure-connected!))
+
+      :else
+      (let [c (or (get-in @(:entries pool) [k :client])
+                  (let [c (fresh-client spec)]
+                    (swap! (:entries pool) assoc-in [k :client] c)
+                    c))]
+        (f c)))))
+
+(defn- call-through [pool k tool-name schema args]
+  (let [e (get @(:entries pool) k)]
+    (when (cooling? pool e)
+      (throw (ex-info (str "MCP server " k " 暂时不可达（" (:error e) "），约 "
+                           (max 1 (quot (- (:down-until e) (now pool)) 1000)) " 秒后再试；请先用别的办法")
+                      {:mcp/server k :mcp/cooling true})))
+    (try
+      (let [r (with-client pool k #(mc/call-tool % tool-name args (cond-> {} schema (assoc :tool-schema schema))))]
+        (when (:down-until e) (mark-up! pool k))
+        (result-text r))
+      (catch Throwable t
+        (when (transport-failure? t) (mark-down! pool k t))
+        (throw t)))))
+
+(defn- pool-inline-tool [pool k mcp-tool]
+  (let [nm (or (get mcp-tool "name") (:name mcp-tool))
+        desc (or (get mcp-tool "description") (:description mcp-tool) "")
+        schema (or (get mcp-tool "inputSchema") (:inputSchema mcp-tool) {:type "object" :properties {}})
+        ui (ui-resource-uri mcp-tool)]
+    (with-meta
+      {:name nm
+       :description (if ui (str desc "\n[UI Resource: " ui "]") desc)
+       :parameters schema
+       :handler (fn [args _ctx] (call-through pool k nm mcp-tool args))}
+      {::mcp true ::ui-resource ui ::server-id k ::pool pool ::raw mcp-tool})))
+
+(defn refresh!
+  "连还没连上的、冷却已过的 server，列它们的工具。失败的标冷却。返回池子。"
+  [pool]
+  (doseq [k (:order pool)
+          :let [e (get @(:entries pool) k)]
+          :when (and (or (nil? (:tools e)) (:down-until e)) (not (cooling? pool e)))]
+    (try
+      (let [tools (with-client pool k mc/list-tools)]
+        (swap! (:entries pool) update k
+               (fn [e] (-> e (assoc :tools (mapv #(pool-inline-tool pool k %) tools))
+                           (dissoc :down-until :error))))
+        (log/info "MCP server 接入:" k "工具" (count tools) "个"))
+      (catch Throwable t (mark-down! pool k t))))
+  pool)
+
+(defn pool-tools
+  "`refresh!` 之后，**当前可用**（不在冷却中）的 server 的全部工具。每次组装请求 / agent 时调它，
+   挂掉的 server 的工具就不在里面。"
+  [pool]
+  (refresh! pool)
+  (let [es @(:entries pool)]
+    (into [] (mapcat (fn [k] (let [e (es k)] (when-not (cooling? pool e) (:tools e))))) (:order pool))))
+
+(defn available-tool-names
+  "现在能用的池内工具名（不触发连接）。"
+  [pool]
+  (let [es @(:entries pool)]
+    (into #{} (comp (remove #(cooling? pool %)) (mapcat :tools) (map :name)) (vals es))))
+
+(defn available?
+  "池内工具现在能不能用；**不是池内的工具一律 true**——可以直接当
+   `flt/tool-availability-filter` 的谓词：`(flt/tool-availability-filter #(mt/available? pool %))`。"
+  [pool tool-name]
+  (let [es @(:entries pool)
+        owner (some (fn [[_ e]] (when (some #(= tool-name (:name %)) (:tools e)) e)) es)]
+    (or (nil? owner) (not (cooling? pool owner)))))
+
+(defn pool-status
+  "每个 server 的状态：`{k {:up? :tools n :error :down-until}}`。"
+  [pool]
+  (into {} (map (fn [[k e]] [k (cond-> {:up? (and (some? (:tools e)) (not (cooling? pool e)))
+                                         :tools (count (:tools e))}
+                                  (:error e) (assoc :error (:error e))
+                                  (:down-until e) (assoc :down-until (:down-until e)))]))
+        @(:entries pool)))
+
+(defn close-pool!
+  "关掉池里的共享客户端。"
+  [pool]
+  (doseq [[k e] @(:entries pool)]
+    (when-let [c (:client e)] (try (mc/close! c) (catch Throwable _ nil)))
+    (swap! (:entries pool) update k dissoc :client))
+  nil)

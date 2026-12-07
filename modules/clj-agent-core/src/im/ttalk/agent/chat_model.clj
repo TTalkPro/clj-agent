@@ -237,9 +237,11 @@
   "这条 token-data 交付给 sink 后，重发会不会让下游看到重复内容。
    全是空串 / nil 的（如 {:token \"\"}）不算交付。"
   [t]
-  (if (map? t)
-    (boolean (some (fn [[_ v]] (not (or (nil? v) (= "" v)))) t))
-    (some? t)))
+  (cond
+    ;; 暂定的工具调用增量（SA-05）：只是预览，重试时下游会重新收到一遍，不算交付
+    (and (map? t) (:partial? t)) false
+    (map? t) (boolean (some (fn [[_ v]] (not (or (nil? v) (= "" v)))) t))
+    :else (some? t)))
 
 (defn- tracking-on-token
   "包一层 on-token：交付过非空 token 即把 emitted 置真。"

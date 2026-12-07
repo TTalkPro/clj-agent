@@ -115,16 +115,29 @@ Filters are assembled once and precompiled into five chains:
 Create a filter with `create-filter`, compose chain results with `fmap`, `fbind`,
 and `fcatch`, and replace filters on an existing client with `with-filters`.
 
+Built-ins added by the Spring AI round:
+- `safeguard-turn-filter` marks its reply as a refusal. Pass `:throw? true` to throw
+  `:guardrail-refusal-error` instead.
+- `completion-gate-filter` and `validation-turn-filter` do not retry refusals.
+- `tool-availability-filter` takes `(fn [tool-name] -> bool)` and drops unavailable
+  tools from the current request's `:tools`.
+
 ## Neutral model data
 
 The `im.ttalk.agent.model.*` namespaces define the stable boundary:
 
 - `model`: `ILLMProvider`, optional async provider protocol.
 - `model.message`: system/user/assistant/tool message constructors and accessors.
-- `model.response`: normalized `ChatResponse`, text, finish reason, and usage.
+- `model.response`: normalized `ChatResponse`, text, finish reason, and usage;
+  `finish-category` (`:completed` `:truncated` `:tool-call` `:filtered` `:other`
+  `:unspecified`), `response-raw-finish-reason`, `mark-refusal`, `refusal?`,
+  `refusal-by`, `cacheable?`, and `throw-if-filtered!`.
 - `model.request`: `ChatRequest` and immutable option helpers.
 - `model.content`: multimodal text/image/file/audio parts.
 - `model.error`: canonical error constructors, predicates, and formatting.
+  `:content-filtered-error` covers `:guardrail-refusal-error`: `content-filtered?`
+  matches both, `guardrail-refusal?` only the latter, and `content-filtered-ex`
+  builds either one.
 - `model.embedding`: optional embedding provider protocol.
 
 Keep application and adapter code on these types whenever possible; vendor wire

@@ -401,6 +401,26 @@ keyword 与字符串键都认；只报第一个问题（一次给模型一个明
 (ctx/with-conversation-id ctx "u1")   ;; 设会话 id（返回新 ctx）
 ```
 
+### 收尾原因大类 / 拒答 / 工具可用性（借鉴 Spring AI 2.1）
+
+```clojure
+(require '[im.ttalk.agent.model.response :as resp]
+         '[im.ttalk.agent.model.error :as err]
+         '[im.ttalk.agent.filter :as flt])
+
+(resp/finish-category r)          ;; :completed :truncated :tool-call :filtered :other :unspecified
+(resp/response-raw-finish-reason r) ;; 厂商原词 "end_turn" / "length" / "sensitive" …
+(resp/refusal? r)                 ;; 护栏拦截（mark-refusal 标过）或 provider 过滤 / 拒答
+(resp/cacheable? r)               ;; 拒答 / 截断 / 空补全 → false
+(resp/throw-if-filtered! r)       ;; 被拦 → 抛 :content-filtered-error / :guardrail-refusal-error
+(err/content-filtered? t)         ;; 两者都认；err/guardrail-refusal? 只认护栏
+
+(flt/safeguard-turn-filter ["敏感词"] :throw? true)      ;; 缺省回一条标成拒答的回复
+(flt/tool-availability-filter #(not (down? %)))          ;; 这一轮不给模型看不可用的工具
+```
+
+收尾闸门 / `validation-turn-filter` 遇到拒答不重试（重试只会再被拒一次）。
+
 ### 中立消息 / 通用 ChatModel
 
 ```clojure

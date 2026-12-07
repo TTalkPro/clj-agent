@@ -69,6 +69,27 @@ subagent clients; doing so can deadlock when both levels wait for the same pool.
 Memory stores persist neutral messages by conversation id. SQLite-backed stores
 should be closed on application shutdown.
 
+## Decisions, parallel branches, tool-call limits
+
+- `im.ttalk.agent.decision`: `yes-no` / `choice` / `score` questions answered in one
+  call with probabilities, returned in question order. A single question can be refused.
+  Use the `DecisionModel` protocol and `chat-decision-model`. Its `:json` mode uses
+  model-reported, uncalibrated probabilities; `:logprobs` reads OpenAI-compatible
+  `top_logprobs`; `:auto` tries logprobs first. Built-ins: `rerank`,
+  `filter-documents` (`relevance-criterion`, `injection-criterion`),
+  `decision-tool-index` (an `IToolIndex` for tool search), `judge`, and `self-refine`.
+- `im.ttalk.agent.parallel`: `run-parallel` with the selection policies `all`,
+  `first-n`, `first-matching`, `at-least`, `succeeded-within`, and `with-timeout`.
+  Unselected branches are cancelled. Values come back in declaration order, with nil
+  for unselected branches.
+- `subagent.delegate`: `fanout-tool` accepts `:select`. `delegate-tool` and
+  `fanout-tool` accept `:context-mode` (`:isolated` by default, `:forked`, `:delegated`,
+  or a function) together with `:parent-memory`.
+- The ReAct loop and SimpleAgent apply per-turn tool-call limits by default
+  (`:tool-call-limits`): 40 calls per tool and 150 in total, and the model is told when it
+  hits a limit. Pass `false` to disable, a map to override, or `:mode :throw` to throw
+  instead. Results carry the `:usage` summed across rounds.
+
 ## Approval and events
 
 - `im.ttalk.agent.approval`: policies, approver chains, session cache, denial

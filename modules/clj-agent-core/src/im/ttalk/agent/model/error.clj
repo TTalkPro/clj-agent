@@ -14,6 +14,9 @@
    - :quota-exhausted-error  欠费 / 额度用尽 / 402（不可重试；**不是限流**，可切备用模型）
    - :context-overflow-error 请求超出上下文窗口（不可重试、不切备用，留给压缩恢复）
    - :empty-completion-error HTTP 200 但无有效内容（可重试，但只走 ChatModel 的独立预算）
+   - :content-filtered-error 内容被安全策略拦下（不可重试）。**一个家族**（SA-03）：
+     `:guardrail-refusal-error`（本地护栏拦截，如 safeguard filter）是它的子类——
+     `content-filtered?` 两者都认，`guardrail-refusal?` 只认后者
 
    厂商业务码（智谱 1309、OpenAI insufficient_quota@429 …）的细分在 provider 边界做
    （`im.ttalk.agent.provider.common.business-codes`），core 只认状态码能下的结论（402）。
@@ -51,7 +54,9 @@
     ;; 欠费：退避变不出额度（designs/provider-reliability.md §1）
     :quota-exhausted-error
     ;; 超长：原样重发只会再超一次
-    :context-overflow-error})
+    :context-overflow-error
+    ;; 被拦：原样重发只会再被拦一次（SA-03）
+    :content-filtered-error :guardrail-refusal-error})
 
 ;;; ============================================================
 ;;; 错误创建
@@ -234,6 +239,33 @@
   "空补全（:empty-completion-error）。"
   [err]
   (and (error? err) (= :empty-completion-error (:type err))))
+
+(def content-filtered-types
+  "内容被拦家族（SA-03）：provider 安全过滤 + 本地护栏拒答。"
+  #{:content-filtered-error :guardrail-refusal-error})
+
+(defn content-filtered?
+  "内容被拦（provider 安全过滤 **或** 本地护栏拒答）。吃错误 map，也吃带 ex-data 的异常。"
+  [x]
+  (let [err (if (instance? Throwable x) (or (:error (ex-data x)) (ex-data x)) x)]
+    (boolean (and (map? err) (contains? content-filtered-types (:type err))))))
+
+(defn guardrail-refusal?
+  "本地护栏拒答（`:guardrail-refusal-error`，`content-filtered?` 的子集）。"
+  [x]
+  (let [err (if (instance? Throwable x) (or (:error (ex-data x)) (ex-data x)) x)]
+    (boolean (and (map? err) (= :guardrail-refusal-error (:type err))))))
+
+(defn content-filtered-ex
+  "构造「内容被拦」异常（ex-data 即错误 map，`exception->error` / `content-filtered?` 都认）。
+   kind：`:provider`（缺省，→ :content-filtered-error）或 `:guardrail`（→ :guardrail-refusal-error）。
+   opts 透传给 `error`（:provider / :context / :code …），另可给 :response（被拦的那条响应）。"
+  ([message] (content-filtered-ex :provider message nil))
+  ([kind message] (content-filtered-ex kind message nil))
+  ([kind message opts]
+   (let [t (if (= :guardrail kind) :guardrail-refusal-error :content-filtered-error)
+         e (error t message (dissoc opts :response))]
+     (ex-info message (cond-> e (:response opts) (assoc :response (:response opts)))))))
 
 ;;; ============================================================
 ;;; 异常转换

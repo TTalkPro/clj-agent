@@ -217,12 +217,32 @@ skill 是一棵文件：`skill://<skill-path>/SKILL.md` 加若干附属文件。
 - client 选项 `:trace-context`（map 或零参函数）把 W3C `traceparent` / `tracestate` / `baggage` 放进 `_meta`；
   `:cache-max-entries` 给 result cache 设条数上限（缺省 512）。
 
+## 连接池：不可达冷却 + 客户端作用域
+
+```clojure
+(require '[im.ttalk.agent.mcp.tools :as mcp-tools])
+
+(def pool (mcp-tools/server-pool [{:url "https://a.example/mcp" :server-id "a"}
+                                  {:command ["npx" "-y" "some-server"] :server-id "b"}]
+                                 :cooldown-ms 30000        ;; 连不上的 server 冷却多久
+                                 :client-scope :shared))   ;; :shared（缺省）| :per-call | (fn [spec] client)
+
+(mcp-tools/pool-tools pool)            ;; 当前可用 server 的工具（会先 refresh!：重试冷却已过的）
+(mcp-tools/available? pool "a_tool")  ;; 冷却中的 server 的工具 → false；池外工具一律 true
+(mcp-tools/pool-status pool)
+```
+
+调用时**传输层**失败（不是 server 回的 JSON-RPC 错误）⇒ 该 server 冷却；冷却中它的工具快速失败、不碰网络。
+配 core 的 `tool-availability-filter`（`(flt/tool-availability-filter #(mcp-tools/available? pool %))`），
+冷却中的工具就不出现在这一轮发给模型的工具列表里，请求照常进行。本模块仍不依赖 agent 侧任何模块。
+
 ## 几条要知道的
 
 1. **传输就是一个函数**。`(fn [msg] resp)` 就是合法 `Transport`——测试因此不起服务、
    不起进程，一个纯函数把整条双时代逻辑跑完；
 2. **连接发生在装配期**。`connect-servers` 会真的去连、去 `tools/list`：server 挂了
    在起服务时就知道，而不是每轮对话多一次网络往返。代价是 server 中途加工具要重启；
+   **运行中**挂掉的那一半交给连接池 `mcp-tools/server-pool`（下一节）；
 3. **工具失败 ≠ 协议失败**。`isError` 是"活没干成"（回给模型让它换个说法），
    JSON-RPC 错误是"我们之间说话出了问题"（抛出来）。两者在客户端与服务端都分开；
 4. **服务端默认不外泄异常消息**。对面是外部客户端，异常消息里常有路径与内部结构；

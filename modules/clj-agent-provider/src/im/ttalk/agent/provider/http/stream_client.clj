@@ -270,7 +270,11 @@
                           (dissoc :make-initial-state :build-response :retry)
                           (assoc :initial-state (make-initial-state)
                                  :on-token (when on-token
-                                             (fn [t] (reset! tokens-out? true) (on-token t)))
+                                             (fn [t]
+                                               ;; 暂定的工具调用增量（`:partial? true`，SA-05）不算「已交付」：
+                                               ;; 它从不被当成调用，重试后会从头再来一遍
+                                               (when-not (:partial? t) (reset! tokens-out? true))
+                                               (on-token t)))
                                  :on-headers (fn [status h]
                                                (reset! hdrs h)
                                                (when-let [f (:on-headers opts)] (f status h)))
@@ -327,7 +331,11 @@
                   (dissoc :make-initial-state :build-response :retry)
                   (assoc :initial-state (make-initial-state)
                          :on-token (when on-token
-                                     (fn [t] (reset! tokens-out? true) (on-token t)))
+                                     (fn [t]
+                                               ;; 暂定的工具调用增量（`:partial? true`，SA-05）不算「已交付」：
+                                               ;; 它从不被当成调用，重试后会从头再来一遍
+                                               (when-not (:partial? t) (reset! tokens-out? true))
+                                               (on-token t)))
                          :on-headers (fn [status h]
                                        (reset! hdrs h)
                                        (when-let [f (:on-headers opts)] (f status h)))

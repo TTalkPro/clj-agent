@@ -61,7 +61,13 @@ embedding support; probe with `embedding-provider?` or equivalent checks.
 Provider stream namespaces convert vendor Server-Sent Events into neutral token
 and response callbacks. `im.ttalk.agent.provider.http.stream-client` adds request
 model validation, cancellation, retry classification, and canonical provider
-errors. HTTP itself is delegated to `im.ttalk/clj-http`; do not instantiate vendor
+errors.
+
+OpenAI-compatible and Anthropic streams also emit provisional tool-call parts:
+`{:tool-call-deltas [{:index :id :name :args-delta}] :partial? true}`. They exist
+for live previews only. They are never executed and never stored, and they do not
+count as delivered output, so they don't switch off the "retry only before the
+first token" rule. The final calls come from the accumulated response. HTTP itself is delegated to `im.ttalk/clj-http`; do not instantiate vendor
 HTTP clients in application code.
 
 Wire and schema namespaces under `im.ttalk.agent.provider.wire.*` and

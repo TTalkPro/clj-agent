@@ -6,6 +6,26 @@
 
 ### ✨ 新增
 
+- **借鉴 Spring AI 2.1 / Spring AI Agent 0.8**（`designs/spring-ai-borrow.md`，任务 `tasks/SA-03.md`～`tasks/SA-09.md`；
+  除工具调用上限缺省开外，其余缺省关闭或行为不变，零新依赖）：
+  - **收尾原因大类**：`response/finish-category`（completed / truncated / tool-call / filtered / other / unspecified），
+    响应保留厂商原词 `response-raw-finish-reason`。
+  - **拒答与内容被拦**：`response/mark-refusal` / `refusal?` / `refusal-by` / `cacheable?` / `throw-if-filtered!`；
+    错误家族 `:content-filtered-error` ⊃ `:guardrail-refusal-error`（`error/content-filtered?` / `guardrail-refusal?`）；
+    `safeguard-turn-filter` 的回复标成拒答（新选项 `:throw?`），收尾闸门 / 结构化输出校验不再重试拒答。
+  - **工具调用上限**：react / simple-agent 选项 `:tool-call-limits`（**缺省开**：每工具 40 / 合计 150，`false` 关闭；`:mode :tell|:throw`；
+    `:tools` 单独上限）；`invoke` / `resume` / simple-agent 的结果带各轮 `:usage` 合计。
+  - **流式暂定工具调用增量**：OpenAI 兼容 / Anthropic 流发 `{:tool-call-deltas [...] :partial? true}`（只供预览，
+    不算调用、不进记忆、不影响「首个 token 前才重试」）。
+  - **DecisionModel**（新 ns `im.ttalk.agent.decision`）：是非 / 单选 / 打分题一次调用带概率回答（单题可拒）；
+    `chat-decision-model`（`:json` 自报 / `:logprobs` / `:auto`，未校准）；`rerank`、`filter-documents`（相关性 / 注入）、
+    `decision-tool-index`（可作 tool-search 索引）、`judge` + `self-refine`。
+  - **并行选取策略**（新 ns `im.ttalk.agent.parallel`）：`run-parallel` + `all` / `first-n` / `first-matching` /
+    `at-least` / `succeeded-within` / `with-timeout`；`fanout-tool` 新选项 `:select`（没采用的子 agent 当场 kill）；
+    `delegate-tool` / `fanout-tool` 新选项 `:context-mode`（`:isolated` 缺省 / `:forked` / `:delegated` / 自定义）+ `:parent-memory`。
+  - **MCP 连接池**：`mcp.tools/server-pool`（运行中连不上的 server 冷却 `:cooldown-ms`，冷却中快速失败；
+    `:client-scope` `:shared` / `:per-call` / 自定义）+ core `flt/tool-availability-filter`（这一轮不给模型看不可用的工具）。
+
 - **A2A 1.0**（新模块 `im.ttalk/clj-agent-a2a`，`im.ttalk.agent.a2a.*`；`designs/a2a-module.md`，任务 `tasks/A-01.md`～`tasks/A-06.md`）：
   1.0 数据模型、11 个操作、JSON-RPC 与 HTTP+JSON 两种绑定、SSE 流式与重订阅、ListTasks、推送通知（SSRF 闸）、
   名片 `supportedInterfaces` / 扩展名片 / ETag / JWS 签名、`A2A-Version` / `A2A-Extensions` 协商、多租户与调用者隔离、
@@ -16,6 +36,16 @@
 - **A2A 审批挂起跨进程续跑**：`executor.agent` 的挂起快照改存 clj-agent 的 PauseStore（选项 `:pause-store`，
   缺省进程内）；配 `sqlite-pause-store` + A2A 的 SQLite 任务存储，进程重启后带 taskId 回 approve / reject 照样续跑；
   环境类失败的挂起（`:env-retry`）也认。英文 API 文档 `docs/en/api/a2a.md`。
+
+### 🔧 行为细节（Spring AI 借鉴轮带来的；除第一条外均向后兼容）
+
+- ⚠️ **工具调用上限缺省开**（同 Spring AI）：每回合每个工具 40 次、合计 150 次，超出的调用不执行、把「已达上限」交给模型；
+  原来不设限。要恢复旧行为传 `:tool-call-limits false`。
+- `make-response` 产出的响应多一个扩展键 `:raw-finish-reason`（厂商原词）。
+- `safeguard-turn-filter` 命中时的回复 `:finish-reason` 由 nil 变为 `:refusal`，并带 `:refusal? true`。
+- react 的 usage 累计不再依赖 `:on-event`；`invoke` / `resume` / simple-agent 的结果多一个 `:usage` 键（一轮都没报 usage 时不带）。
+- 流式 `on-token` 会收到新的 token-data 形状 `{:tool-call-deltas … :partial? true}`；只按 `:token` / `:reasoning-token`
+  取值的消费方不受影响。
 
 ## [0.8.0] - 2026-12-02（MCP 第二轮：Skills 扩展与对照补齐）
 

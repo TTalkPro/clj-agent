@@ -137,7 +137,11 @@
       "content_block_start"
       (let [block (:content_block event)
             block-index (:index event)]
-        [(update state :content-blocks assoc block-index block) nil])
+        [(update state :content-blocks assoc block-index block)
+         ;; tool_use 块开头：发一个暂定部件（带 id / name，参数增量为空），SA-05
+         (when (= "tool_use" (:type block))
+           {:tool-call-deltas [{:index block-index :id (:id block) :name (:name block) :args-delta ""}]
+            :partial? true})])
 
       ;; 内容块增量更新 - 处理文本流
       "content_block_delta"
@@ -166,7 +170,12 @@
                 partial-json (:partial_json delta)]
             [(update-in state [:content-blocks block-index :input]
                         append-str partial-json)
-             nil])
+             ;; 暂定部件（SA-05）：只给界面预览，最终参数以 content_block_stop 解析的为准
+             (when (seq partial-json)
+               {:tool-call-deltas [(cond-> {:index block-index :args-delta partial-json}
+                                     (get-in state [:content-blocks block-index :id])
+                                     (assoc :id (get-in state [:content-blocks block-index :id])))]
+                :partial? true})])
 
           ;; 思考/推理增量（extended thinking）：累积到块 :thinking 与顶层 :reasoning-accumulated，
           ;; 通过 :reasoning-token 单独 emit（不放进 :token，避免污染答案流）

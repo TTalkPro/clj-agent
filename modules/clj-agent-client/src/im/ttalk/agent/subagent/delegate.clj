@@ -20,7 +20,10 @@
                      :subagent-fn (fn [_ _] {:provider p :model \"gpt-4o\"})
                      :timeout 120000}))
    (create-agent {:tools [#'my-tool research-tool] ...})"
-  (:require [im.ttalk.agent.subagent.manager :as mgr]
+  (:require [im.ttalk.agent.memory :as memory]
+            [im.ttalk.agent.model.message :as msg]
+            [im.ttalk.agent.parallel :as par]
+            [im.ttalk.agent.subagent.manager :as mgr]
             [clojure.string]))
 
 (set! *warn-on-reflection* true)
@@ -126,6 +129,46 @@
   (when deadline (max 0 (- deadline (System/currentTimeMillis)))))
 
 ;;; ============================================================
+;;; 上下文传递（SA-07，对标 Spring AI Agent 的 ISOLATED / FORKED / DELEGATED）
+;;; ============================================================
+
+(defn without-dangling
+  "去掉父历史里**还没有结果**的 assistant(tool_calls)——那正是发起这次委派的那条，
+   子 agent 看到一个悬空调用只会困惑（provider 也会拒）。"
+  [msgs]
+  (let [paired (into #{} (keep :tool-call-id) msgs)]
+    (into [] (remove (fn [m] (and (= :assistant (:role m))
+                                  (seq (:tool-calls m))
+                                  (some #(not (paired (:id %))) (:tool-calls m)))))
+          msgs)))
+
+(defn- parent-history [config ctx]
+  (let [store (:parent-memory config)
+        cid (get ctx :conversation-id)]
+    (if (and store cid) (without-dangling (memory/mem-get store cid)) [])))
+
+(defn- with-context-mode
+  "按 `:context-mode` 给子 agent 配记忆：
+   - `:isolated`（缺省）：空白开始（manager 的缺省 `:memory false`）；
+   - `:forked` / `:delegated`：从父历史的**副本**开始（要 `:parent-memory`），子 agent 的过程不回写父历史。
+     clj-agent 里两者等价——委派本来就是父的一次工具调用，「请求」与「最终答案」以
+     tool_call / 工具结果的形式进父历史，正是 Spring DELEGATED 回写的那两样；
+   - `(fn [parent-msgs args ctx] -> 种子消息)`：自定义（parent-msgs 同 :forked，没配 :parent-memory 时为 []）。"
+  [subagent-config config args ctx]
+  (let [mode (or (:context-mode config) :isolated)]
+    (if (= :isolated mode)
+      subagent-config
+      (let [parent (parent-history config ctx)
+            seed (cond
+                   (fn? mode) (vec (mode parent args ctx))
+                   (#{:forked :delegated} mode) parent
+                   :else (throw (ex-info (str "未知的 :context-mode " mode) {:mode mode})))
+            sid (str "sub-" (java.util.UUID/randomUUID))
+            store (memory/in-memory-store)]
+        (when (seq seed) (memory/mem-add store sid (mapv msg/normalize seed)))
+        (assoc subagent-config :memory store :conversation-id sid)))))
+
+;;; ============================================================
 ;;; 公开 API
 ;;; ============================================================
 
@@ -141,6 +184,10 @@
    - :timeout      超时毫秒（可选，默认 60000）
    - :observer     观察者工厂（可选，见 ns docstring）
    - :subagent-name 给观察者看的子 agent 名（可选，缺省取工具名）
+   - :context-mode  `:isolated`（缺省）| `:forked` | `:delegated` | `(fn [parent-msgs args ctx] -> 种子消息)`，
+                    见 `with-context-mode`（SA-07）
+   - :parent-memory 父 agent 的 ChatMemory（`:forked` / `:delegated` 要它，按 ToolContext 的
+                    `:conversation-id` 读父历史）
 
    返回内联工具 map，可放入 :tools 列表。"
   [config]
@@ -169,7 +216,7 @@
   "首段：拼 prompt、spawn、await（`delegate-tool` 的 handler 抽出来，好让
    续跑那条路读起来是并列的两支）。"
   [config subagent-fn seed-fn result-fn timeout args ctx]
-  (let [subagent-config (subagent-fn args ctx)
+  (let [subagent-config (with-context-mode (subagent-fn args ctx) config args ctx)
         seed       (seed-fn args ctx)
         background (get-arg args :context)
         task       (get-arg args :task)
@@ -194,11 +241,43 @@
                     :parent-tool-call-id (get ctx :tool/call-id)}]
     (run-sync spec timeout)))
 
+(defn- fanout-select
+  "按选取策略收 fan-out（SA-07）：每路一个分支等自己的子 agent；策略收的时候没结束的 kill 掉。
+   `:timeout` 作总死线叠在策略上。所有 spawn-id 最后都 drop。"
+  [tasks spawn-ids policy timeout]
+  (try
+    (let [branch (fn [sid]
+                   (fn []
+                     (let [o (mgr/await! sid timeout)]
+                       (if (contains? o :ok)
+                         (str (:ok o))
+                         (throw (ex-info (safe-result-str o) {:outcome o}))))))
+          {:keys [values status errors satisfied?]}
+          (par/run-parallel (mapv branch spawn-ids) (par/with-timeout policy timeout)
+                            :on-cancel (fn [i] (mgr/kill! (spawn-ids i))))
+          entries (map-indexed
+                   (fn [i task]
+                     (str "任务: " task "\n结果: "
+                          (case (status i)
+                            :selected (values i)
+                            :failed (.getMessage ^Throwable (errors i))
+                            :succeeded "（已完成，未采用）"
+                            :cancelled "（未采用，已取消）")))
+                   tasks)]
+      (str (when-not satisfied? "（选取策略的要求没有达到，以下是已有结果）\n\n")
+           (clojure.string/join "\n\n---\n\n" entries)))
+    (finally
+      (doseq [sid spawn-ids] (mgr/drop! sid)))))
+
 (defn fanout-tool
   "构建并发 fan-out 委派工具。
 
    LLM 传入 tasks 列表，每个任务独立 spawn 子 agent 并发执行，汇总所有结果。
-   config 键同 delegate-tool。"
+   config 键同 delegate-tool，另加：
+   - :select  选取策略（`im.ttalk.agent.parallel` 的 `first-n` / `first-matching` / `at-least` /
+              `succeeded-within` / `all`，SA-07）。给了就按策略收：没采用的子 agent 当场 kill，
+              结果里标「未采用」；`:timeout` 仍是总死线。不给 = 旧行为（等全部，逐个汇总）。
+              `first-matching` 的 pred 收到的是子 agent 的结果字符串。"
   [config]
   (let [subagent-fn (:subagent-fn config)
         seed-fn     (or (:seed-fn config) (constantly ""))
@@ -226,7 +305,8 @@
                                ;; 并发 spawn 所有子 agent
                                spawn-ids (map-indexed
                                           (fn [idx task]
-                                            (let [spec {:subagent-config (subagent-fn (assoc args :task task) ctx)
+                                            (let [spec {:subagent-config (with-context-mode (subagent-fn (assoc args :task task) ctx)
+                                                                                     config args ctx)
                                                         :prompt          (compose-prompt seed background task)
                                                         :result-fn       result-fn
                                                         :owner           owner
@@ -245,8 +325,10 @@
                                                         :parent-tool-call-id (get ctx :tool/call-id)}]
                                               (:ok (mgr/spawn! spec))))
                                           tasks)
-                               spawn-ids (vec spawn-ids)
-                               deadline  (deadline-ms timeout)
+                               spawn-ids (vec spawn-ids)]
+                           (if-let [policy (:select config)]
+                             (fanout-select tasks spawn-ids policy timeout)
+                           (let [deadline  (deadline-ms timeout)
                                ;; 共享截止时间，顺序 await（总等待时间 ≤ timeout）
                                ;; R6: try/finally 保 drop! — 与 run-sync 同款，
                                ;; 被引擎超时 interrupt 时 await! 抛 InterruptedException，
@@ -263,7 +345,7 @@
                               entries   (mapv (fn [task outcome]
                                                (str "任务: " task "\n结果: " (safe-result-str outcome)))
                                              tasks outcomes)]
-                          (clojure.string/join "\n\n---\n\n" entries)))))}))
+                          (clojure.string/join "\n\n---\n\n" entries)))))))}))
 
 (defn management-tools
   "返回一组异步管理工具（5 个内联工具 map），让 LLM 跨轮自主管理子 agent。

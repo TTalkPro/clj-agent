@@ -4,7 +4,28 @@
 
 ---
 
-# 【当前轮】A2A 1.0：新模块 clj-agent-a2a（2026-12-03）
+# 【当前轮】借鉴 Spring AI 2.1 / Spring AI Agent 0.8（2026-12-06）
+
+> 起因：Spring AI 2.1.0 GA（2026-11-20）与孵化中的 Spring AI Agent 0.8.0（2026-12-03）。逐项对照后
+> 只做 clj-agent 缺的或 Spring 设计明显更好的；已有的（工具确认、扩展模型、迭代预算）与不适合的
+> （Boot 自动配置、向量库、Micrometer、托管判别 API、checkpoint 续跑）在设计稿里写明理由。
+> 设计：[designs/spring-ai-borrow.md](designs/spring-ai-borrow.md)。
+> 状态：**✅ 7 项完成**（2026-12-06；只编码，未提交）。SA-01 / SA-02 Session 已撤回：会话管理归上层（设计稿 §3）。编号前缀 `SA`。
+> 门禁：`bb test` + `bb check-docs` + `clojure -M:test:copilotkit --focus :examples`。
+
+| 任务 | 内容 | 状态 |
+|---|---|---|
+| [SA-03](tasks/SA-03.md) | 收尾原因大类 + 拒答标记 + 内容被拦错误家族（闸门不重试拒答） | ✅ |
+| [SA-04](tasks/SA-04.md) | 每回合工具调用上限（tell / throw）+ usage 跨轮合计 | ✅ |
+| [SA-05](tasks/SA-05.md) | 流式暂定工具调用增量（`:tool-call-deltas` + `:partial?`） | ✅ |
+| [SA-06](tasks/SA-06.md) | DecisionModel：是非 / 单选 / 打分 + 重排 / 筛选 / 选工具 / 评审 + 自我修正 | ✅ |
+| [SA-07](tasks/SA-07.md) | 并行选取策略（`parallel`）+ fanout `:select` + 子 agent `:context-mode` | ✅ |
+| [SA-08](tasks/SA-08.md) | MCP 连接池：不可达冷却 + 客户端作用域；core `tool-availability-filter` | ✅ |
+| [SA-09](tasks/SA-09.md) | 文档、登记与验收 | ✅ |
+
+---
+
+# 【上一轮】A2A 1.0：新模块 clj-agent-a2a（2026-12-03）
 
 > 起因：用户要求 A2A 能力进 clj-agent（原在 Keelson 的 `clj-a2a`，不带 Keelson 的依赖与约定），
 > HTTP 服务端 / 客户端照 MCP 走 adapter，存储与执行器同样走 adapter。2026-06-03 删掉的旧 `clj-agent-a2a`
@@ -24,7 +45,7 @@
 
 ---
 
-# 【上一轮】MCP 2026-07-28 第二轮：Skills 扩展与对照补齐（2026-11-30）
+# 【上上轮】MCP 2026-07-28 第二轮：Skills 扩展与对照补齐（2026-11-30）
 
 > 起因：对照 MCP `2026-07-28` 规范与 TypeScript SDK `main`（v2），0.7 的扩展只是声明、没有运行时；
 > Skills 扩展（SEP-2640）与几项核心细节（显示字段、completion、URL 模式 elicitation、`-32021` 能力闸、
@@ -45,7 +66,7 @@
 
 ---
 
-# 【上上轮】MCP 2026-07-28 新能力升级（2026-11-28）
+# 【更早】MCP 2026-07-28 新能力升级（2026-11-28）
 
 > 起因：对照 MCP `2026-07-28` 规范与 TypeScript SDK `main`，把本轮可落地的 core hardening、
 > MRTR、subscriptions、cacheable results、standard/custom headers 一次立项。

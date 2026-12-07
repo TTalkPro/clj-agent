@@ -150,7 +150,19 @@
          {:reasoning-token rtext
           :reasoning? true}]
 
-        ;; 仅工具调用 / 仅角色 / 空串 / 其他：状态已在上面更新，无 token 下发
+        ;; 工具调用增量（SA-05）：发**暂定**的部件 `{:tool-call-deltas [...] :partial? true}`——
+        ;; 只给界面预览（参数边到边显示），从不被当成调用、也不进记忆；最终调用以
+        ;; build-response 累积出来的为准。同块若有正文，正文优先（增量照样累积，只是这一块不预览）
+        (seq (:tool_calls delta))
+        [state {:tool-call-deltas (mapv (fn [tc]
+                                          (cond-> {:index (or (:index tc) 0)
+                                                   :args-delta (or (get-in tc [:function :arguments]) "")}
+                                            (:id tc) (assoc :id (:id tc))
+                                            (get-in tc [:function :name]) (assoc :name (get-in tc [:function :name]))))
+                                        (:tool_calls delta))
+                :partial? true}]
+
+        ;; 仅角色 / 空串 / 其他：状态已在上面更新，无 token 下发
         :else
         [state nil]))))
 
