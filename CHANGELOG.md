@@ -2,7 +2,14 @@
 
 本项目版本号形如 `0.x.<git-count>`（各模块同步）。本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织。
 
-## [Unreleased]
+## [0.9.0] - 2026-12-07（A2A 1.0 与借鉴 Spring AI 2.1）
+
+minor 走到 `0.9`：新增 A2A 1.0 模块，并对照 Spring AI 2.1 GA / Spring AI Agent 0.8
+借鉴收尾原因、拒答、工具调用上限、DecisionModel、并行选取与 MCP 连接池。
+除工具调用上限缺省开外，其余缺省关闭或行为不变，零新依赖。各模块同步 `0.9.<git-count>`。
+
+总览：`designs/a2a-module.md`、`designs/spring-ai-borrow.md`；
+任务 `tasks/A-01.md`～`tasks/A-06.md`、`tasks/SA-03.md`～`tasks/SA-09.md`。
 
 ### ✨ 新增
 

@@ -58,9 +58,9 @@
   deploy      {:doc "推 Clojars（需 CLOJARS_USERNAME / CLOJARS_PASSWORD）"
                :task (build-task "deploy")}
 
-  version     {:doc "打印当前版本号（0.6.<git-count-revs>）"
+  version     {:doc "打印当前版本号（0.9.<git-count-revs>）"
                :override-builtin true
-               :task (println (str "0.6." (str/trim (:out (shell {:out :string} "git rev-list HEAD --count")))))}
+               :task (println (str "0.9." (str/trim (:out (shell {:out :string} "git rev-list HEAD --count")))))}
 
   ;; ---------------- 测试 / 门禁 ----------------
 

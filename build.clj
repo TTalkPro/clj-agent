@@ -27,8 +27,8 @@
             [deps-deploy.deps-deploy :as dd]))
 
 ;; 版本在项目根算一次：git-count-revs 跟着 *project-root* 走，但全部模块同属一个
-;; 仓库、共用 0.8.<git-count> 逐提交对齐的版本方案，故不允许按模块各算各的。
-(def version (format "0.8.%s" (b/git-count-revs nil)))
+;; 仓库、共用 0.9.<git-count> 逐提交对齐的版本方案，故不允许按模块各算各的。
+(def version (format "0.9.%s" (b/git-count-revs nil)))
 
 (def ^:private scm-url "https://github.com/TTalkPro/clj-agent")
 
