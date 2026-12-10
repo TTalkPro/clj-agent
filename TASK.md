@@ -4,7 +4,28 @@
 
 ---
 
-# 【当前轮】借鉴 Spring AI 2.1 / Spring AI Agent 0.8（2026-12-06）
+# 【当前轮】MCP 服务端推送 + 服务端拆模块（0.10，2026-12-09）
+
+> 起因：coxswain 对外提供 MCP，只用了 clj-agent-mcp 的 `handle-message` / `check-headers`，HTTP 端点、推送流、`ping`、
+> 工具出错处理都是它自己补的；用户定先把缺口补进 clj-agent，之后 coxswain 改用 clj-agent 的 MCP HTTP 端点 + 守卫 + Jetty。
+> 设计：[designs/mcp-push-and-server-core.md](designs/mcp-push-and-server-core.md)。
+> 状态：**✅ 8 项全部完成**（2026-12-09；只编码，未提交）。编号前缀 `MS`。版本升到 0.10。
+> 门禁：`bb test` + `bb check-docs` + `clojure -M:test:copilotkit --focus :examples`；另有 `bb jlink-check`。
+
+| 任务 | 内容 | 状态 |
+|---|---|---|
+| [MS-01](tasks/MS-01.md) | 服务端推送：`mcp.notifier` 广播 hub、HTTP 端点 listen ⇒ SSE 长流、legacy GET 推送流 | ✅ |
+| [MS-02](tasks/MS-02.md) | 协议细节：legacy `ping`、`listChanged`、capabilities 重复键核对 | ✅ |
+| [MS-03](tasks/MS-03.md) | `serve-subscription!` 边取边写；stdio 推送 | ✅ |
+| [MS-04](tasks/MS-04.md) | 工具出错钩子 `:on-tool-error`、日志去向 `:log`、`call-tool-result` | ✅ |
+| [MS-05](tasks/MS-05.md) | 客户端 HTTP `listen!` 修复（`sse/feed!` 收字符串）+ 真 HTTP 测试 | ✅ |
+| [MS-06](tasks/MS-06.md) | 拆模块 `clj-agent-server-core`（通用 HTTP + MCP 端点，只依赖 mcp + ring-core） | ✅ |
+| [MS-07](tasks/MS-07.md) | jlink 模块清单（`java.base,java.sql`）+ `bb jlink-check` + CI | ✅ |
+| [MS-08](tasks/MS-08.md) | 文档、版本 0.10、登记与安装 | ✅ |
+
+---
+
+# 【上一轮】借鉴 Spring AI 2.1 / Spring AI Agent 0.8（2026-12-06）
 
 > 起因：Spring AI 2.1.0 GA（2026-11-20）与孵化中的 Spring AI Agent 0.8.0（2026-12-03）。逐项对照后
 > 只做 clj-agent 缺的或 Spring 设计明显更好的；已有的（工具确认、扩展模型、迭代预算）与不适合的
@@ -25,7 +46,7 @@
 
 ---
 
-# 【上一轮】A2A 1.0：新模块 clj-agent-a2a（2026-12-03）
+# 【上上轮】A2A 1.0：新模块 clj-agent-a2a（2026-12-03）
 
 > 起因：用户要求 A2A 能力进 clj-agent（原在 Keelson 的 `clj-a2a`，不带 Keelson 的依赖与约定），
 > HTTP 服务端 / 客户端照 MCP 走 adapter，存储与执行器同样走 adapter。2026-06-03 删掉的旧 `clj-agent-a2a`
@@ -45,7 +66,7 @@
 
 ---
 
-# 【上上轮】MCP 2026-07-28 第二轮：Skills 扩展与对照补齐（2026-11-30）
+# 【更早】MCP 2026-07-28 第二轮：Skills 扩展与对照补齐（2026-11-30）
 
 > 起因：对照 MCP `2026-07-28` 规范与 TypeScript SDK `main`（v2），0.7 的扩展只是声明、没有运行时；
 > Skills 扩展（SEP-2640）与几项核心细节（显示字段、completion、URL 模式 elicitation、`-32021` 能力闸、

@@ -3,16 +3,17 @@
  :mvn/repos {"central" {:url "https://repo1.maven.org/maven2/"}
              "clojars" {:url "https://repo.clojars.org/"}}
 
- ;; clj-agent-server 的缺省 adapter：Jetty 12（designs/server-module.md）。只有这个模块认识 Jetty；
- ;; 用别的 Ring 服务端就不要引它。
+ ;; clj-agent-server(-core) 的缺省 adapter：Jetty 12（designs/server-module.md）。只有这个模块认识 Jetty；
+ ;; 用别的 Ring 服务端就不要引它。只依赖 clj-agent-server-core（0.10 起）：只要 MCP 端点的宿主配它就够，
+ ;; 不拉 AG-UI / A2A；要 AG-UI / A2A 路由的再加 clj-agent-server。
  :deps {org.clojure/clojure {:mvn/version "1.12.6"}
-        im.ttalk/clj-agent-server {:local/root "../clj-agent-server"}
+        im.ttalk/clj-agent-server-core {:local/root "../clj-agent-server-core"}
         ring/ring-jetty-adapter {:mvn/version "1.15.6"}}
 
  :aliases
  {:dev {:extra-paths ["dev" "test"]}
 
-  ;; 测试设施（JDK HttpClient、SSE 读者）与 clj-agent-server 共用一份
-  :test {:extra-paths ["test" "../clj-agent-server/test"]
+  ;; 测试设施（JDK HttpClient、SSE 读者）与 clj-agent-server(-core) 共用一份
+  :test {:extra-paths ["test" "../clj-agent-server-core/test"]
          :extra-deps {lambdaisland/kaocha {:mvn/version "1.85.1342"}}
          :main-opts ["-m" "kaocha.runner"]}}}

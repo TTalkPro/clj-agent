@@ -6,7 +6,7 @@
             [im.ttalk.agent.mcp.client :as mc]
             [im.ttalk.agent.mcp.protocol :as p]
             [im.ttalk.agent.mcp.server :as srv]
-            [im.ttalk.agent.server.agui.http :as ahttp]
+            [im.ttalk.agent.server.origin :as origin]
             [im.ttalk.agent.server.jetty :as jetty]
             [im.ttalk.agent.server.mcp :as mcp-http])
   (:import (java.io ByteArrayInputStream)))
@@ -94,13 +94,18 @@
       (let [r (h (req :post :body (rpc 1 "tools/list" {}) :headers (merge (mcp-headers "tools/list") {"origin" "http://evil.example"})))]
         (is (= 403 (:status r)))
         (is (nil? (get-in r [:headers "Access-Control-Allow-Origin"]))))))
-  (let [h (mcp-http/handler server {:origin-allowed (ahttp/origin-allow "http://app.example") :allow-headers ["X-Extra"]})]
+  (let [h (mcp-http/handler server {:origin-allowed (origin/origin-allow "http://app.example") :allow-headers ["X-Extra"]})]
     (let [r (h (req :post :body (rpc 1 "tools/list" {}) :headers (merge (mcp-headers "tools/list") {"origin" "http://app.example"})))]
       (is (= 200 (:status r)))
       (is (= "http://app.example" (get-in r [:headers "Access-Control-Allow-Origin"]))))
     (let [r (h (req :options :headers {"origin" "http://app.example"}))]
       (is (str/includes? (get-in r [:headers "Access-Control-Allow-Headers"]) "Mcp-Method"))
-      (is (str/includes? (get-in r [:headers "Access-Control-Allow-Headers"]) "X-Extra")))))
+      (is (str/includes? (get-in r [:headers "Access-Control-Allow-Headers"]) "X-Extra"))))
+  (testing "origin-loopback：只放 http(s)://回环名"
+    (let [ok? (origin/origin-loopback)]
+      (is (every? ok? ["http://localhost:5173" "http://127.0.0.1" "https://[::1]:8443" "http://LOCALHOST"]))
+      (is (not-any? ok? ["null" "http://evil.example" "http://127.0.0.1.evil.example" "file://localhost"
+                         "http://localhost@evil.example" "http://localhost/x" "" nil])))))
 
 (deftest async-arity
   (let [h (mcp-http/handler server)

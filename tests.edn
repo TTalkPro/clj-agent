@@ -17,6 +17,7 @@
                        "modules/clj-agent-agui/test"
                        "modules/clj-agent-a2a/test"
                        "modules/clj-agent-tools/test"
+                       "modules/clj-agent-server-core/test"
                        "modules/clj-agent-server/test"
                        "modules/clj-agent-server-jetty/test"]}
          {:id :examples

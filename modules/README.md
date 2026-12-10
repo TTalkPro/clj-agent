@@ -17,8 +17,9 @@ clj-agent/
 │   ├── clj-agent-agui/      # (可选)Agent Runtime 后台机制 + AG-UI 协议,依赖 core + client + mcp
 │   ├── clj-agent-a2a/       # (可选)A2A 1.0 协议(任务 / 存储与执行器 adapter / 端点纯函数 / 客户端),依赖 core + client + http
 │   ├── clj-agent-tools/     # (可选)编码类 agent 工具(文件 / 补丁 / exec / web_fetch),依赖 core + http
-│   ├── clj-agent-server/    # (可选)AG-UI、MCP 与 A2A 的 HTTP 服务端,纯 Ring 处理器;依赖 agui + mcp + a2a + http + ring-core
-│   └── clj-agent-server-jetty/ # (可选)clj-agent-server 的缺省 adapter:Jetty 12 宿主
+│   ├── clj-agent-server-core/ # (可选)HTTP 服务端通用部分 + MCP 端点(含推送),纯 Ring 处理器;只依赖 mcp + ring-core
+│   ├── clj-agent-server/    # (可选)AG-UI 与 A2A 的 HTTP 服务端,纯 Ring 处理器;依赖 server-core + agui + a2a
+│   └── clj-agent-server-jetty/ # (可选)server-core / server 的缺省 adapter:Jetty 12 宿主;只依赖 server-core
 ├── bb.edn                   # 开发任务(bb test / bb jar / bb release …)
 ├── build.clj                # 三模块统一构建发布(tools.build)
 └── deps.edn                 # 根配置(开发/测试一次性加载全部模块)
@@ -191,23 +192,29 @@ Netty / ByteBuf / channel 类型不进 provider 配置或返回值。v1 每条�
 
 ---
 
-### 1.10 clj-agent-server / clj-agent-server-jetty — AG-UI 与 MCP 的 HTTP 服务端(可选)
+### 1.10 clj-agent-server-core / clj-agent-server / clj-agent-server-jetty — AG-UI、A2A 与 MCP 的 HTTP 服务端(可选)
 
-**职责**: 把 clj-agent-agui 的 runtime 与 clj-agent-mcp 的服务端纯函数接到 HTTP 上。**服务端协议就是 Ring SPEC**:
-`clj-agent-server` 全是 Ring 处理器 / 中间件(路由、本机访问守卫、请求体上限、SSE、AG-UI 路由、MCP Streamable HTTP 端点),
-不认识任何具体服务端;`clj-agent-server-jetty` 是缺省 adapter(Jetty 12 宿主)。换 http-kit / Undertow = 把同一个 Ring 处理器
-交给它们,外加 `im.ttalk.agent.server.adapter.*` 的流式垫片(这两家不实现 SPEC 的流式正文,实测见设计 §1)。
+**职责**: 把 clj-agent-agui 的 runtime、clj-agent-a2a 的端点纯函数与 clj-agent-mcp 的服务端纯函数接到 HTTP 上。**服务端协议就是
+Ring SPEC**:全是 Ring 处理器 / 中间件,不认识任何具体服务端;`clj-agent-server-jetty` 是缺省 adapter(Jetty 12 宿主)。换 http-kit /
+Undertow = 把同一个 Ring 处理器交给它们,外加 `im.ttalk.agent.server.adapter.*` 的流式垫片(这两家不实现 SPEC 的流式正文,实测见设计 §1)。
 
-- `im.ttalk.agent.server.{routing,guard,http,sse,strings}` - 通用的 Ring 层(移植自 Keelson clj-net-server)
-- `im.ttalk.agent.server.agui` 与 `.agui.*` - AG-UI 路由(移植自 Keelson clj-agui-server)
-- `im.ttalk.agent.server.mcp` - MCP Streamable HTTP 端点
-- `im.ttalk.agent.server.adapter.{http-kit,undertow}` - adapter 侧垫片
-- `im.ttalk.agent.server.jetty` - Jetty 12 宿主(在 clj-agent-server-jetty 里)
+0.10 拆成三块(ns 名不变,`designs/mcp-push-and-server-core.md` §5):
 
-**为什么单独成模块**: design-principles §2.2——web 依赖不进核心,适配器做成可选模块。Ring 只进 clj-agent-server,Jetty 只进
-clj-agent-server-jetty。
+- **clj-agent-server-core**(只依赖 clj-agent-mcp + ring-core):
+  - `im.ttalk.agent.server.{routing,guard,origin,http,sse,strings}` - 通用的 Ring 层(移植自 Keelson clj-net-server)
+  - `im.ttalk.agent.server.mcp` - MCP Streamable HTTP 端点(JSON、`subscriptions/listen` 的 SSE 长流、legacy GET 推送流)
+  - `im.ttalk.agent.server.adapter.{http-kit,undertow}` - adapter 侧垫片
+- **clj-agent-server**(依赖 server-core + agui + a2a):
+  - `im.ttalk.agent.server.agui` 与 `.agui.*` - AG-UI 路由(移植自 Keelson clj-agui-server)
+  - `im.ttalk.agent.server.a2a` - A2A 1.0 端点
+- **clj-agent-server-jetty**(只依赖 server-core):`im.ttalk.agent.server.jetty` - Jetty 12 宿主
 
-**依赖**: `clj-agent-agui`、`clj-agent-mcp`、`clj-http`; ring-core, cheshire(jetty 模块另加 ring-jetty-adapter)
+**为什么单独成模块**: design-principles §2.2——web 依赖不进核心,适配器做成可选模块。Ring 只进 server(-core),Jetty 只进
+clj-agent-server-jetty。只对外提供 MCP 的宿主配 server-core + server-jetty 就够,不拉 AG-UI / A2A / agent 运行时;
+裁剪运行时只要 `java.base,java.sql`(`bb jlink-check`)。
+
+**依赖**: server-core:`clj-agent-mcp`(→ `clj-http`)、ring-core;server:server-core、`clj-agent-agui`、`clj-agent-a2a`、cheshire;
+jetty:server-core、ring-jetty-adapter
 (设计与判据见 `designs/server-module.md`;示例 `examples/server/demo.clj`)
 
 ---

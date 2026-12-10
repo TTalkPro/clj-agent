@@ -79,7 +79,10 @@ clj-agent/
 │   ├── clj-agent-core/      # Protocol (im.ttalk.agent.model) + chat-client primitives; zero deps
 │   ├── clj-agent-client/    # Agent runtime (client/react/memory/subagent), depends on core
 │   ├── clj-agent-provider/  # Vendor adapters (im.ttalk.agent.provider.*), implement protocol, depend on core
-│   └── clj-agent-agui/      # (optional) Agent runtime backend + AG-UI protocol (im.ttalk.agent.agui.*), depends on core + client
+│   ├── clj-agent-agui/      # (optional) Agent runtime backend + AG-UI protocol (im.ttalk.agent.agui.*), depends on core + client
+│   ├── clj-agent-server-core/  # (optional) Ring basics + MCP endpoint with server push; depends on mcp + ring-core only
+│   ├── clj-agent-server/    # (optional) AG-UI and A2A endpoints as Ring handlers; depends on server-core + agui + a2a
+│   └── clj-agent-server-jetty/ # (optional) Jetty 12 host; depends on server-core only
 ├── examples/              # Usage Examples
 ├── docs/                  # Design Documents
 ├── scripts/check_docs.clj # Docs-vs-code gate (JVM Clojure, see below)
@@ -100,9 +103,9 @@ The English documentation map follows a module-oriented structure:
 | [Client API](docs/en/api/client.md) | SimpleAgent, ReAct, memory, HITL, subagents |
 | [Provider API](docs/en/api/provider.md) | Provider factories and supported adapters |
 | [AG-UI API](docs/en/api/agui.md) | Detached runs and reconnectable event streams |
-| [MCP API](docs/en/api/mcp.md) | MCP clients, servers, transports, tools |
+| [MCP API](docs/en/api/mcp.md) | MCP clients, servers (with server push), transports, tools |
 | [A2A API](docs/en/api/a2a.md) | Agent2Agent 1.0 server, client, store and executor adapters |
-| [Server API](docs/en/api/server.md) | Ring routes, SSE, security, Jetty host |
+| [Server API](docs/en/api/server.md) | Ring routes, SSE, security, MCP endpoint with push, Jetty host, jlink module list |
 | [Tools and HTTP](docs/en/api/tools-and-http.md) | Workspace tools and standalone HTTP client |
 | [Design documents](docs/README.md) | Design records and implementation notes |
 
@@ -608,7 +611,8 @@ bb jar           # jar all five modules; `bb jar core` for just one
 bb install       # install into the local ~/.m2
 bb release       # per module: clean → jar → install (full pre-release flow)
 bb deploy        # push to Clojars (needs CLOJARS_USERNAME / CLOJARS_PASSWORD)
-bb version       # current version (0.4.<git-count-revs>)
+bb version       # current version (0.10.<git-count-revs>)
+bb jlink-check   # build a jlink runtime from scripts/jlink-modules.txt and smoke-test the MCP endpoint on Jetty in it
 
 bb repl                       # REPL with all module sources on the classpath
 bb repl simpleagent_examples  # load an example first, then drop into the REPL
@@ -616,7 +620,7 @@ bb repl simpleagent_examples  # load an example first, then drop into the REPL
 
 The build itself lives in the root `build.clj` (tools.build) — `bb` is just the entry
 point, `clojure -T:build jar :module core` works too. All five modules share one build:
-same pom-data, same `0.4.<git-count>` version scheme, switched per module via
+same pom-data, same `0.10.<git-count>` version scheme, switched per module via
 `b/set-project-root!`.
 
 > **Why core must be installed before client/provider are jarred**: their `deps.edn`

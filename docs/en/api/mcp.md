@@ -46,7 +46,51 @@ Namespace: `im.ttalk.agent.mcp.server`
 `handle-message` is a pure one-message-in/one-response-out function and is the
 preferred entry point for HTTP hosts. `stdio-server!` runs the stdio transport and
 blocks until stdin closes. The server reports only capabilities it can actually
-serve.
+serve. A ready-made Ring endpoint (with server push) lives in
+`im.ttalk/clj-agent-server-core` — see [Server API](server.md).
+
+### Server push (0.10)
+
+Namespace: `im.ttalk.agent.mcp.notifier`
+
+```clojure
+(require '[im.ttalk.agent.mcp.notifier :as notifier]
+         '[im.ttalk.agent.mcp.server :as srv])
+
+(def hub (notifier/notifier))
+(def s (srv/server {:name "my-server" :version "1.0" :tools [weather-tool] :notifier hub}))
+
+(notifier/tools-changed! hub)   ; tell every open listener; returns how many got it
+(notifier/close-all! hub)       ; end every stream gracefully
+```
+
+| Function | Contract |
+|---|---|
+| `notifier` | Create a broadcast hub (mutable, outlives per-request server values) |
+| `tools-changed!` / `prompts-changed!` / `resources-changed!` / `resource-updated!` / `notify!` | Deliver a notification to the listeners that want it |
+| `listener-count` / `close-all!` | Count open listeners; end them all gracefully |
+
+With `:notifier` the server accepts `subscriptions/listen` filters for what it has
+(tools always; prompts / resources when present) and reports `listChanged` in its
+capabilities. Modern listeners receive only the kinds they subscribed to; legacy
+listeners (HTTP GET push stream, stdio after `initialize`) receive everything.
+
+`serve-subscription!` streams incrementally: `(srv/serve-subscription! sub write! {:closed cf})`
+registers the event source before writing the acknowledgment, writes each event as it
+arrives, and stops when `cf` completes or `write!` returns `false`. `stdio-server!`
+serves listen streams on virtual threads so the read loop keeps running.
+
+### Tool errors and logging
+
+| Option | Contract |
+|---|---|
+| `:on-tool-error` | `(fn [{:keys [tool args exception ctx]}] ...)`: a string becomes an `isError` text result, a map is returned as the `CallToolResult` (with `isError` added), `nil` keeps the default |
+| `:log` | `nil` = timbre (default), `false` = silent, `(fn [level message data])` = host-defined |
+| `:expose-error-messages?` | Include exception messages in the default error result (default `false`: class name only) |
+
+`(srv/call-tool-result m)` marks a handler's return value as a complete
+`CallToolResult` that is passed through unchanged. Legacy `ping` answers `{}`;
+modern `ping` stays `-32601` (removed in 2026-07-28).
 
 Protocol constants and envelopes are isolated in
 `im.ttalk.agent.mcp.protocol`. It supports the modern per-request protocol era and

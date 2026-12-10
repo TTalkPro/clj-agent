@@ -86,6 +86,11 @@
    :elicitation-create  "elicitation/create"
    :subscriptions-listen "subscriptions/listen"
    :subscriptions-acknowledged "notifications/subscriptions/acknowledged"
+   ;; 服务端推送的变更通知（modern 走 subscriptions/listen 流，legacy 走 GET 推送流 / stdio）
+   :tools-list-changed  "notifications/tools/list_changed"
+   :prompts-list-changed "notifications/prompts/list_changed"
+   :resources-list-changed "notifications/resources/list_changed"
+   :resources-updated   "notifications/resources/updated"
    ;; Skills 扩展（io.modelcontextprotocol/skills，SEP-2640）
    :skills-list         "skills/list"
    :skills-get          "skills/get"

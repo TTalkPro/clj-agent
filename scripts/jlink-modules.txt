@@ -1,0 +1,8 @@
+# clj-agent-server-core 的 MCP 端点 + clj-agent-server-jetty（Jetty 12）在裁剪运行时里要的 JDK 模块
+# （designs/mcp-push-and-server-core.md §6；`bb jlink-check` 按本文件造运行时并跑 scripts/jlink_smoke.clj）。
+# 一行一个，# 开头是注释。2026-12-09 在 JDK 25.0.2 上实测：只给 java.base ⇒ ClassNotFoundException: java.sql.Timestamp
+# （clojure.core 的 #inst 打印用它）；java.sql 会带上 java.logging / java.xml / java.transaction.xa。
+# 宿主按需另加：java.net.http（还用 clj-http / MCP 客户端时）、jdk.httpserver（还用 com.sun.net.httpserver 时）、
+# jdk.unsupported（别的库要 sun.misc.Unsafe 时）、jdk.crypto.ec（JDK 21 上 HTTPS 用 EC 证书时；JDK 22 起已并进 java.base）。
+java.base
+java.sql

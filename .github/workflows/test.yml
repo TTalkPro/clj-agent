@@ -39,12 +39,42 @@ jobs:
       - name: Check docs match code
         run: bb check-docs
 
+  # 裁剪运行时冒烟：MCP 端点 + Jetty 在 jlink 造的最小运行时里能起、能推送（scripts/jlink-modules.txt）
+  jlink:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Clojure
+        uses: DeLaGuardo/setup-clojure@13.2
+        with:
+          cli: latest
+          bb: latest
+
+      - name: Cache deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.gitlibs
+          key: ${{ runner.os }}-deps-${{ hashFiles('**/deps.edn') }}
+          restore-keys: ${{ runner.os }}-deps-
+
+      - name: jlink smoke
+        run: bb jlink-check
+
   test:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        module: [ clj-http, clj-http-apache, clj-http-netty, clj-agent-core, clj-agent-client, clj-agent-provider, clj-agent-mcp, clj-agent-agui, clj-agent-tools, clj-agent-server, clj-agent-server-jetty ]
+        module: [ clj-http, clj-http-apache, clj-http-netty, clj-agent-core, clj-agent-client, clj-agent-provider, clj-agent-mcp, clj-agent-agui, clj-agent-a2a, clj-agent-tools, clj-agent-server-core, clj-agent-server, clj-agent-server-jetty ]
     steps:
       - uses: actions/checkout@v4
 

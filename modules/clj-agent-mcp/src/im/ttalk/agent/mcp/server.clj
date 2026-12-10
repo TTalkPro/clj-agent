@@ -41,12 +41,15 @@
       提供，web 层在调 `handle-message` 之前先过一遍。"
   (:require [cheshire.core :as json]
             [clojure.string :as str]
+            [im.ttalk.agent.mcp.notifier :as notifier]
             [im.ttalk.agent.mcp.protocol :as p]
             [im.ttalk.agent.mcp.skills :as skills]
             [taoensso.timbre :as log])
-  (:import (java.nio.charset StandardCharsets)
+  (:import (java.io IOException)
+           (java.nio.charset StandardCharsets)
            (java.security MessageDigest)
            (java.util Base64)
+           (java.util.concurrent CompletableFuture)
            (javax.crypto Mac)
            (javax.crypto.spec SecretKeySpec)))
 
@@ -212,8 +215,17 @@
    - `:resources`          `[{:uri :name :description :mimeType :read (fn [uri] contents)}]`
    - `:prompts`            `[{:name :description :arguments :get (fn [args] messages)}]`
    - `:ctx`                传给工具 handler 的第二个参数（缺省 `{}`）
-  - `:subscriptions`       变更源声明：四个 filter key + `:events` 函数；没有就拒绝 listen
+   - `:subscriptions`      变更源声明：四个 filter key + `:events` 函数；没有就拒绝 listen。
+                           `:events` 收 `{:id :filter :closed}`（`:closed` 是流结束信号 `CompletableFuture`，可能为 nil）
+   - `:notifier`           `mcp.notifier/notifier` 建的广播 hub：给了就由它当 `:events`（没写 `:subscriptions` 时
+                           缺省接受 toolsListChanged，有提示词 / 资源时再加对应的那几类），legacy 客户端也能收到推送
+                           （HTTP GET 推送流、stdio）。宿主调 `notifier/tools-changed!` 通知所有监听者
    - `:expose-error-messages?` 工具抛异常时，把**异常消息**也回给客户端（缺省 `false`）
+   - `:on-tool-error`      `(fn [{:keys [tool args exception ctx]}] …)`：工具抛异常时由宿主决定回什么——回字符串 ⇒
+                           一块 text 的 `isError` 结果；回 map ⇒ 当 `CallToolResult` 原样回（没写 `isError` 就补 true）；
+                           回 nil ⇒ 缺省行为。钩子自己抛 ⇒ 缺省行为
+   - `:log`                日志去向：缺省 nil = timbre；`false` = 不打；`(fn [level message data])` = 交给宿主
+                           （宿主是 TUI 时 timbre 往终端打会花屏）。`level` 是 `:warn` / `:error` / `:info`
 
    ## 为什么异常消息默认不外泄
 
@@ -223,9 +235,16 @@
    这是一次**显式**的取舍，不是偷偷做的决定。"
   [{:keys [name version tools resources prompts instructions ctx subscriptions
            resource-templates cache-hints extensions expose-error-messages?
-           title description website-url icons methods complete]
+           title description website-url icons methods complete
+           on-tool-error log] hub :notifier
     :or {name "clj-agent-mcp" version "0.3"}
     skill-defs :skills}]
+  (when (and hub (not (notifier/notifier? hub)))
+    (throw (ex-info ":notifier 要用 mcp.notifier/notifier 建" {:notifier hub})))
+  (when (and on-tool-error (not (fn? on-tool-error)))
+    (throw (ex-info ":on-tool-error 必须是函数" {})))
+  (when-not (or (nil? log) (false? log) (fn? log))
+    (throw (ex-info ":log 只能是 nil / false / 函数" {:log log})))
   {:info (cond-> {:name name :version version}
            title (assoc :title title)
            description (assoc :description description)
@@ -250,7 +269,20 @@
                        extensions))
    :expose-error-messages? (boolean expose-error-messages?)
    :ctx (or ctx {})
-   :subscriptions subscriptions
+   :notifier hub
+   :on-tool-error on-tool-error
+   :log log
+   :subscriptions (cond
+                    (nil? hub) subscriptions
+                    ;; 有 hub：没给 :events 就由 hub 供事件；没给 filter 就按手上有什么来接受
+                    :else (cond-> (or subscriptions
+                                      {:tools-list-changed true
+                                       :prompts-list-changed (boolean (seq prompts))
+                                       :resources-list-changed (boolean (or (seq resources) skill-defs))
+                                       :resource-subscriptions (vec (keep :uri resources))})
+                            (not (:events subscriptions))
+                            (assoc :events (fn [{:keys [filter closed]}]
+                                             (notifier/subscribe hub filter closed)))))
    :tools (vec tools)
    :resources (vec resources)
    :resource-templates (vec resource-templates)
@@ -262,21 +294,31 @@
 
 (defn capabilities
   "只报**真有东西**的那几位。空的工具表还报 `tools` 是谎报能力位——客户端会照着
-   去 `tools/list`，拿回一个空数组，然后不知道该怪谁。"
-  [s]
+   去 `tools/list`，拿回一个空数组，然后不知道该怪谁。
+
+   `listChanged`：只在真推得出去时报。modern（`server/discover`，缺省 arity）看 `:subscriptions` 接受哪几类；
+   legacy（`initialize`）只认 `:notifier`——legacy 的推送走 GET 推送流 / stdio，那条路只有 hub 供得上事件。
+
+   键一律是**关键字**（cheshire 编出来就是 wire 名）。宿主要改这份 map，就用关键字键改——再 assoc 一个同名的
+   字符串键，JSON 里会出现两个 `\"tools\"`。"
+  ([s] (capabilities s :modern))
+  ([s era]
   (let [skills? (some? (:skills s))
         ;; 给了 :skills 就替调用方把扩展声明好（声明了扩展却不答 skills/* 才是坑）；显式写的设置优先
         extensions (cond-> (:extensions s)
                      (and skills? (not (contains? (:extensions s) skills/extension-id)))
-                     (assoc skills/extension-id (skills/extension-settings)))]
+                     (assoc skills/extension-id (skills/extension-settings)))
+        subs (:subscriptions s)
+        push? (if (= :legacy era) (some? (:notifier s)) (some? subs))
+        changed (fn [k] (if (and push? (true? (get subs k))) {:listChanged true} {}))]
     (cond-> {}
-      (seq (:tools s)) (assoc :tools {})
+      (seq (:tools s)) (assoc :tools (changed :tools-list-changed))
       ;; Skills 扩展要求同时声明 resources（skill 文件就是资源）
-      (or (seq (:resources s)) skills?) (assoc :resources {})
-      (seq (:prompts s)) (assoc :prompts {})
+      (or (seq (:resources s)) skills?) (assoc :resources (changed :resources-list-changed))
+      (seq (:prompts s)) (assoc :prompts (changed :prompts-list-changed))
       (:complete s) (assoc :completions {})
       ;; 空设置也必须发 `{}`：声明“我认识这个扩展”和声明设置是两件事
-      (some? extensions) (assoc :extensions extensions))))
+      (some? extensions) (assoc :extensions extensions)))))
 
 ;;; ============================================================
 ;;; cache hints
@@ -484,8 +526,10 @@
   "`subscriptions/listen` 的服务端 seam：**不启动线程、不注册全局表**。
 
    `:subscriptions` 配置支持四个 wire 能力位；`:events` 是
-   `(fn [{:keys [id filter]}])`，返回 finite/infinite sequence 的 wire notification。
-   返回的 record 由 web 层决定怎么流式；`serve-subscription!` 是最小通用 owner。"
+   `(fn [{:keys [id filter closed]}])`，返回 finite/infinite sequence 的 wire notification
+   （`closed` 是这条流结束的信号，可能为 nil；无限序列应在它完成时结束，否则断开的流收不了尾）。
+   返回的 record 由 web 层决定怎么流式；`serve-subscription!` 是通用 owner（HTTP 端点与 stdio 都用它）。
+   record 的 `:events` 是 `(fn ([]) ([{:keys [closed]}]))`。"
   [s msg]
   (let [id (get msg "id")
         accepted (accepted-subscription-filter s (get-in msg ["params" "notifications"]))]
@@ -495,26 +539,79 @@
         (when-not (fn? events)
           (throw (ex-info "subscriptions 配置需要 :events 函数" {})))
         (->Subscription true id accepted
-                        #(map (fn [event] (p/with-subscription-id event id))
-                              (events {:id id :filter accepted}))
+                        (fn
+                          ([] (map (fn [event] (p/with-subscription-id event id))
+                                   (events {:id id :filter accepted})))
+                          ([{:keys [closed]}]
+                           (map (fn [event] (p/with-subscription-id event id))
+                                (events (cond-> {:id id :filter accepted}
+                                          closed (assoc :closed closed))))))
                         (-> (p/result-response id {}
                                                 {:protocol-version (p/protocol-version-of msg)
                                                  :server-info (:info s)})
                             (p/with-result-subscription-id id)))))))
 
 (defn serve-subscription!
-  "把 `::subscription` 顺序写到 `write!`：ack → events → graceful close response。
-   返回写出的帧数（测试断言顺序用）。`write!` 返回什么由 owner 决定。"
-  [subscription write!]
-  (when-not (instance? Subscription subscription)
-    (throw (ex-info "serve-subscription! 只接受 server/Subscription" {})))
-  (let [{:keys [id filter events close-result]} subscription
-        frames (into [(p/subscription-acknowledged id filter)]
-                     (map (fn [event] (p/with-subscription-id event id)))
-                     (events))]
-    (run! write! frames)
-    (write! close-result)
-    (inc (count frames))))
+  "把 `Subscription` **边取边写**到 `write!`：ack → events（来一条写一条）→ graceful close response。
+   阻塞到事件序列结束或流被关掉；返回写出的帧数。
+
+   - 事件源在写 ack **之前**就取好（hub 在这一刻登记）：ack 之后的变化不会漏；
+   - `opts` 的 `:closed`（`CompletableFuture`）是这条流的结束信号：对端断开 / 停机时由 owner 完成，
+     这里看到它完成就不再写（graceful close 也不写——写不出去了）；不给就自建一个。返回前总会完成它（hub 据此注销）；
+   - `write!` 回 `false` 或抛异常 ⇒ 当作对端走了：完成 `:closed`、停（异常照抛）。回别的值照常继续。"
+  ([subscription write!] (serve-subscription! subscription write! nil))
+  ([subscription write! {:keys [closed]}]
+   (when-not (instance? Subscription subscription)
+     (throw (ex-info "serve-subscription! 只接受 server/Subscription" {})))
+   (let [{:keys [id filter events close-result]} subscription
+         ^CompletableFuture closed (or closed (CompletableFuture.))
+         evs (events {:closed closed})
+         n (volatile! 0)
+         emit! (fn [frame]
+                 (let [r (try (write! frame)
+                              (catch Throwable t (.complete closed true) (throw t)))]
+                   (vswap! n inc)
+                   (when (false? r) (.complete closed true))))]
+     (try
+       (emit! (p/subscription-acknowledged id filter))
+       (loop [xs evs]
+         (when-not (.isDone closed)
+           (when-let [xs (seq xs)]
+             (when-not (.isDone closed)
+               (emit! (first xs))
+               (recur (rest xs))))))
+       (when-not (.isDone closed)
+         (emit! close-result))
+       @n
+       (finally (.complete closed true))))))
+
+(defn legacy-events
+  "legacy 客户端（2025-11-25 及更早）的推送事件源：`:notifier` 上登记一个收全部通知的监听者，回它的阻塞事件序列；
+   没配 `:notifier` ⇒ nil（这台 server 没有推送）。`closed` 完成 ⇒ 注销、序列结束。
+   HTTP 端点的 GET 推送流与 `stdio-server!` 用它；自己写传输的宿主也可以。"
+  [s closed]
+  (when-let [hub (:notifier s)]
+    (notifier/subscribe hub :legacy closed)))
+
+(defn call-tool-result
+  "工具 handler 想**自己组** `CallToolResult`（`isError`、多块 content、自带 structuredContent）时，用它包一下返回值：
+   原样回给客户端，不再经缺省的「字符串 ⇒ text、map ⇒ structuredContent」包装。"
+  [result]
+  (when-not (map? result)
+    (throw (ex-info "call-tool-result 要一个 CallToolResult map" {:result result})))
+  (vary-meta result assoc ::call-tool-result true))
+
+(defn- log!
+  "按 `:log` 选项打日志：nil ⇒ timbre；false ⇒ 不打；函数 ⇒ 交给宿主（宿主的函数抛了也不影响请求）。"
+  [s level message data]
+  (let [l (:log s)]
+    (cond
+      (false? l) nil
+      (fn? l) (try (l level message data) (catch Throwable _ nil))
+      :else (case level
+              :error (log/error message (pr-str data))
+              :info (log/info message (pr-str data))
+              (log/warn message (pr-str data))))))
 
 (defn- call-tool!
   [s params]
@@ -534,16 +631,27 @@
       (try
         (let [v ((:handler tool) args (:ctx s))]
           ;; MRTR 结果必须作为 Result 返回，不能被 tool-result 塞进 structuredContent
-          (if (p/input-required? v)
-            v
-            (tool-result v)))
+          (cond
+            (p/input-required? v) v
+            (::call-tool-result (meta v)) (with-meta v nil)
+            :else (tool-result v)))
         (catch Throwable t
           ;; 完整消息**只进日志**；回给客户端的默认只有类名（见 `server` 的 docstring）
-          (log/warn "MCP server 工具抛异常:" nm (.getMessage t))
-          (tool-error-result
-           (if (:expose-error-messages? s)
-             (str "工具执行失败: " (.getName (class t)) ": " (.getMessage t))
-             (str "工具执行失败: " (.getName (class t)) "（详情见 server 日志）"))))))))
+          (log! s :warn "MCP server 工具抛异常" {:tool nm :exception (.getName (class t)) :message (.getMessage t)})
+          (or (when-let [f (:on-tool-error s)]
+                (try
+                  (let [r (f {:tool nm :args args :exception t :ctx (:ctx s)})]
+                    (cond
+                      (string? r) (tool-error-result r)
+                      (map? r) (cond-> r (not (contains? r "isError")) (assoc "isError" true))
+                      :else nil))
+                  (catch Throwable t2
+                    (log! s :warn "MCP server :on-tool-error 钩子抛异常" {:tool nm :message (.getMessage t2)})
+                    nil)))
+              (tool-error-result
+               (if (:expose-error-messages? s)
+                 (str "工具执行失败: " (.getName (class t)) ": " (.getMessage t))
+                 (str "工具执行失败: " (.getName (class t)) "（详情见 server 日志）")))))))))
 
 (defn- read-resource!
   [s params]
@@ -727,7 +835,7 @@
                                            (str header " 含 HTTP 不安全字符"))))))
                headers)
          (when (and reason (not= reason "duplicate"))
-           (log/warn "MCP tools/call 的 x-mcp-header schema 非法:" tool-name reason)
+           (log! s :warn "MCP tools/call 的 x-mcp-header schema 非法" {:tool tool-name :reason reason})
            nil))))))
 
 (defn check-headers
@@ -822,7 +930,7 @@
                      requested
                      p/version-2025-11)]
     (cond-> {"protocolVersion" negotiated
-             "capabilities" (capabilities s)
+             "capabilities" (capabilities s :legacy)
              "serverInfo" (:info s)}
       (:instructions s) (assoc "instructions" (:instructions s)))))
 
@@ -866,6 +974,10 @@
                                          {:protocol-version pv
                                           :server-info (:info s)})))))
 
+      ;; legacy 的 ping：回空结果（老客户端拿它探活）。modern 已删掉这个方法，带 `_meta` 的 ping 照旧 -32601
+      (= method (p/method :ping))
+      (p/result-response id {})
+
       :else
       ;; 没有 `_meta` 也不是 initialize：按 legacy 请求服务（我们本来就无状态）
       (let [r (dispatch s method params)]
@@ -884,7 +996,11 @@
 
    1. **响应只写 stdout，日志只写 stderr**。往 stdout 打一行日志，对面的解析器就
       废了——这是 stdio server 最常见的翻车方式；
-   2. **一行一条，不能有裸换行**。`p/encode` 出来的 JSON 本身不含换行。"
+   2. **一行一条，不能有裸换行**。`p/encode` 出来的 JSON 本身不含换行。
+
+   推送（designs/mcp-push-and-server-core.md §4）：modern 的 `subscriptions/listen` 在一条虚拟线程上
+   `serve-subscription!`（边取边写，不挡读循环）；配了 `:notifier` 时，legacy 客户端发过 `initialize` 后，
+   hub 的通知直接写到 stdout。所有写出串行化（一行不会被两条消息交错）；stdin 关闭时收掉全部流。"
   ([s] (stdio-server! s *in* *out*))
   ([s in out]
    (let [r (java.io.BufferedReader. (if (instance? java.io.Reader in)
@@ -892,16 +1008,52 @@
                                       (java.io.InputStreamReader. ^java.io.InputStream in "UTF-8")))
          w (java.io.BufferedWriter. (if (instance? java.io.Writer out)
                                       ^java.io.Writer out
-                                      (java.io.OutputStreamWriter. ^java.io.OutputStream out "UTF-8")))]
-     (loop []
-       (when-let [line (.readLine r)]
-         (when-not (str/blank? line)
-           (let [msg (p/parse line)
-                 resp (if msg
-                        (handle-message s msg)
-                        (p/error-response nil :parse-error "不是合法的 JSON"))]
-             (when resp
-               (.write w ^String (p/encode resp))
-               (.newLine w)
-               (.flush w))))
-         (recur))))))
+                                      (java.io.OutputStreamWriter. ^java.io.OutputStream out "UTF-8")))
+         lock (Object.)
+         write! (fn [m]
+                  (locking lock
+                    (.write w ^String (p/encode m))
+                    (.newLine w)
+                    (.flush w))
+                  true)
+         streams (atom [])
+         spawn! (fn [^CompletableFuture closed f]
+                  (swap! streams conj [closed
+                                       (Thread/startVirtualThread
+                                        ^Runnable (fn []
+                                                    (try (f)
+                                                         (catch IOException _ nil)
+                                                         (catch Throwable t
+                                                           (log! s :warn "MCP stdio 推送流出错" {:message (.getMessage t)}))
+                                                         (finally (.complete closed true)))))]))
+         legacy? (atom false)]
+     (try
+       (loop []
+         (when-let [line (.readLine r)]
+           (when-not (str/blank? line)
+             (let [msg (p/parse line)
+                   resp (if msg
+                          (handle-message s msg)
+                          (p/error-response nil :parse-error "不是合法的 JSON"))]
+               (cond
+                 (nil? resp) nil
+
+                 (instance? Subscription resp)
+                 (let [closed (CompletableFuture.)]
+                   (spawn! closed #(serve-subscription! resp write! {:closed closed})))
+
+                 :else
+                 (do
+                   ;; legacy 握手过的连接：先登记（之后的变化不漏），再回 initialize 的响应
+                   (when (and (map? msg) (= "initialize" (get msg "method")) (:notifier s)
+                              (compare-and-set! legacy? false true))
+                     (let [closed (CompletableFuture.)
+                           evs (legacy-events s closed)]
+                       (spawn! closed #(doseq [ev evs] (write! ev)))))
+                   (write! resp)))))
+           (recur)))
+       (finally
+         ;; stdin 关了：收掉全部推送流（hub 注销、阻塞的事件序列结束）
+         (doseq [[^CompletableFuture closed ^Thread t] @streams]
+           (.complete closed true)
+           (.join t 2000)))))))

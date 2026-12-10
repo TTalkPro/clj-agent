@@ -613,15 +613,31 @@
                                           (when on-message (on-message msg)))))})]
          (reset! handle h)
          (swap! state assoc :stream (select-keys h [:future :cancel]))
+         ;; 流在 ack 之前就结束了（非 2xx、连接失败、回调抛异常）⇒ 立刻报，别干等 ack 超时
+         (.whenComplete ^java.util.concurrent.CompletableFuture (:future h)
+                        (reify java.util.function.BiConsumer
+                          (accept [_ v t] (deliver ack (if t [::failed t] [::ended v])))))
          (let [first-ack (deref ack timeout-ms ::timeout)]
            (cond
              (map? first-ack) (assoc @state :ack first-ack)
              (= ::not-ack first-ack)
-             (throw (ex-info "subscriptions/listen 首帧不是 ack" {:id id}))
+             (do (close-fn) (throw (ex-info "subscriptions/listen 首帧不是 ack" {:id id})))
              (= ::bad-ack first-ack)
-             (throw (ex-info "subscriptions/listen ack 与请求不匹配" {:id id}))
+             (do (close-fn) (throw (ex-info "subscriptions/listen ack 与请求不匹配" {:id id})))
+             (and (vector? first-ack) (= ::failed (first first-ack)))
+             (let [^Throwable t (second first-ack)
+                   t (if (instance? java.util.concurrent.CompletionException t) (or (.getCause t) t) t)]
+               (throw (ex-info (str "subscriptions/listen 流在 ack 之前失败: " (.getMessage ^Throwable t))
+                               {:id id} t)))
+             (vector? first-ack)
+             (let [{:keys [status body]} (second first-ack)]
+               (throw (t/transport-error (str "subscriptions/listen 流在 ack 之前结束"
+                                              (when status (str "（HTTP " status "）")))
+                                         {:id id :status status
+                                          :body (some-> body str (subs 0 (min 500 (count (str body)))))})))
              :else
-             (throw (ex-info "subscriptions/listen ack 超时" {:id id :timeout-ms timeout-ms})))))
+             (do (close-fn)
+                 (throw (ex-info "subscriptions/listen ack 超时" {:id id :timeout-ms timeout-ms}))))))
        ;; 非 HTTP transport：server handle-message 返回 Subscription seam（loopback）。
        (let [r (t/send! (:transport c) req)]
          (if-let [err (p/response-error r)]
@@ -630,22 +646,30 @@
              (throw (ex-info "transport 不支持 subscriptions/listen 长流" {:response r}))
              (let [{:keys [id filter events close-result]} r
                    accepted filter
-                   ack {:id id :accepted accepted}]
+                   ack {:id id :accepted accepted}
+                   ;; 流结束信号：关流时完成它 ⇒ server 侧的阻塞事件源（notifier hub）随之结束
+                   closed (java.util.concurrent.CompletableFuture.)
+                   cancel (fn []
+                            (swap! state assoc :closed? true)
+                            (.complete closed true))]
                  (when-not (accepted-filters? requested accepted)
                    (throw (ex-info "subscriptions/listen ack 与请求不匹配" {:requested requested :accepted accepted})))
-               (let [h {:future (future
+               (let [evs (events {:closed closed})          ; 先登记，再交 ack
+                     h {:future (future
                                   (when on-message (on-message (p/subscription-acknowledged id accepted)))
                                   (run! (fn [event]
                                           (when-not (:closed? @state)
                                             (when on-message (on-message event))))
-                                        (events))
-                                  (when on-message (on-message close-result))
-                                  (swap! state assoc :close-result (p/response-result close-result))
-                                  (when on-close (on-close (:close-result @state)))
+                                        evs)
+                                  (when-not (.isDone closed)
+                                    (when on-message (on-message close-result))
+                                    (swap! state assoc :close-result (p/response-result close-result))
+                                    (when on-close (on-close (:close-result @state))))
+                                  (.complete closed true)
                                   @state)
-                         :cancel close-fn}]
+                         :cancel cancel}]
                  (reset! handle h)
-                 (swap! state assoc :accepted accepted :stream (select-keys h [:future :cancel]))
+                 (swap! state assoc :accepted accepted :close! cancel :stream (select-keys h [:future :cancel]))
                  (assoc @state :ack ack))))))))))
 
 ;;; ============================================================

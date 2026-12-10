@@ -11,7 +11,7 @@
     ;; 于是本地跑 test 会静默跳过整个 Agent 运行时。别再删它。
     ;; mcp 同样缺席过（2026-11-09 补上，designs/http-module.md §8）。
     (def modules ["clj-http" "clj-http-apache" "clj-http-netty" "clj-agent-core" "clj-agent-client" "clj-agent-provider" "clj-agent-mcp"
-                  "clj-agent-agui" "clj-agent-a2a" "clj-agent-tools" "clj-agent-server" "clj-agent-server-jetty"])
+                  "clj-agent-agui" "clj-agent-a2a" "clj-agent-tools" "clj-agent-server-core" "clj-agent-server" "clj-agent-server-jetty"])
 
     (defn module-dir
       "吃 core / clj-agent-core 两种写法。"
@@ -58,9 +58,9 @@
   deploy      {:doc "推 Clojars（需 CLOJARS_USERNAME / CLOJARS_PASSWORD）"
                :task (build-task "deploy")}
 
-  version     {:doc "打印当前版本号（0.9.<git-count-revs>）"
+  version     {:doc "打印当前版本号（0.10.<git-count-revs>）"
                :override-builtin true
-               :task (println (str "0.9." (str/trim (:out (shell {:out :string} "git rev-list HEAD --count")))))}
+               :task (println (str "0.10." (str/trim (:out (shell {:out :string} "git rev-list HEAD --count")))))}
 
   ;; ---------------- 测试 / 门禁 ----------------
 
@@ -89,6 +89,30 @@
    ;; 必须跑在 JVM Clojure 上：它 require 全部源码 ns 再 ns-resolve 文档里的
    ;; alias/sym（还要 next.jdbc / sqlite 这类 JVM 依赖），bb 跑不动。
    :task (clojure "-M scripts/check_docs.clj")}
+
+  jlink-check
+  {:doc "裁剪运行时冒烟：按 scripts/jlink-modules.txt 用 jlink 造运行时，在里面起 MCP 端点 + Jetty 打一遍（scripts/jlink_smoke.clj）"
+   ;; designs/mcp-push-and-server-core.md §6。临时目录用 clj-agent-jlink- 前缀，跑完删（.13 的 /tmp 是共享 tmpfs）。
+   ;; jlink 取 $JAVA_HOME/bin/jlink，没设 JAVA_HOME 就用 PATH 上的。⛔ 本文件按 EDN 读：不能写 #(…) / #"…"。
+   :task (let [mods (->> (str/split-lines (slurp "scripts/jlink-modules.txt"))
+                         (map str/trim)
+                         (remove (fn [l] (or (str/blank? l) (str/starts-with? l "#"))))
+                         (str/join ","))
+               dir "modules/clj-agent-server-jetty"
+               sep java.io.File/pathSeparator
+               cp (->> (str/split (str/trim (:out (shell {:dir dir :out :string} "clojure -Spath")))
+                                  (re-pattern (java.util.regex.Pattern/quote sep)))
+                       (map (fn [p] (if (fs/absolute? p) p (str (fs/absolutize (fs/path dir p))))))
+                       (str/join sep))
+               tmp (fs/create-temp-dir {:prefix "clj-agent-jlink-"})
+               rt (str (fs/path tmp "rt"))
+               jbin (fn [t] (if-let [h (System/getenv "JAVA_HOME")] (str (fs/path h "bin" t)) t))]
+           (println "jlink --add-modules" mods)
+           (try
+             (shell (jbin "jlink") "--add-modules" mods "--output" rt
+                    "--strip-debug" "--no-header-files" "--no-man-pages")
+             (shell (str (fs/path rt "bin" "java")) "-cp" cp "clojure.main" "scripts/jlink_smoke.clj")
+             (finally (fs/delete-tree tmp))))}
 
   check
   {:doc "test + check-docs（提交前跑这个）"

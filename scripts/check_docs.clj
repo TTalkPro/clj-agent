@@ -103,6 +103,7 @@
    "modules/clj-http/README.md"
    "modules/clj-http-apache/README.md"
    "modules/clj-http-netty/README.md"
+   "modules/clj-agent-server-core/README.md"
    "modules/clj-agent-server/README.md"
    "modules/clj-agent-server-jetty/README.md"])
 

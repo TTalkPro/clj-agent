@@ -47,6 +47,7 @@
             [taoensso.timbre :as log])
   (:import [java.io BufferedWriter]
            [java.net.http HttpClient]
+           [java.nio.charset StandardCharsets]
            [java.util.concurrent Callable Executors ExecutorService TimeUnit]))
 
 (set! *warn-on-reflection* true)
@@ -153,27 +154,33 @@
         :else (p/parse body))))
   (close! [_] nil))
 
+(defn- line-feeder
+  "一行 SSE ⇒ 喂进分帧核（**要字节**：`sse/feed!` 只收 byte[]）⇒ 每条完整事件的 `data` 解析成 JSON 后调 `on-message`。
+   HTTP listener 与 `consume-sse-lines!` 共用这一份（曾经 HTTP 那份直接喂字符串 ⇒ ClassCastException 被流吞掉、
+   一帧都收不到、30s 后报 ack 超时，而只有直接喂行的测试，没测出来）。"
+  [on-message]
+  (let [parser (sse/parser)]
+    (fn [line]
+      (sse/feed! parser (.getBytes (str line "\n") StandardCharsets/UTF_8))
+      (loop []
+        (when-let [event (sse/take-event! parser)]
+          (when-let [msg (try (json/parse-string (:data event))
+                              (catch Exception _ nil))]
+            (on-message msg))
+          (recur))))))
+
 (defn consume-sse-lines!
   "把已经到达的 SSE 行喂进 WHATWG 分帧核，每条完整 `data` 解析 JSON 后调 `on-message`。
    这是 listener 的纯逻辑一半；测试可以直接喂行，不用起 socket。"
   [lines on-message]
-  (let [parser (sse/parser)]
-    (run! (fn [line]
-            (sse/feed! parser (.getBytes (str line "\n") "UTF-8"))
-            (loop []
-              (when-let [event (sse/take-event! parser)]
-                (when-let [msg (try (json/parse-string (:data event))
-                                    (catch Exception _ nil))]
-                  (on-message msg))
-                (recur))))
-          lines)))
+  (run! (line-feeder on-message) lines))
 
 (defn stream-listen!
   "POST `subscriptions/listen` 并增量读取 SSE。
 
    返回 `{:future :cancel}`：future 在流结束时完成；`:on-response` 可用于检查
    HTTP status / Content-Type。每条 JSON 都回调；graceful close response 也会回调，
-   server 关流后 future 正常完成。"
+   server 关流后 future 正常完成。`:on-message` 抛异常 ⇒ 流中止、future 以它异常完成。"
   [{:keys [http url headers timeout-ms] :as tp}
    {:keys [request on-message on-response first-byte-ms idle-ms]}]
   (when-not (instance? HttpTransport tp)
@@ -188,23 +195,14 @@
              pv (http/assoc-header "MCP-Protocol-Version" (str pv))
              method (http/assoc-header "Mcp-Method" (str method))
              rname (http/assoc-header "Mcp-Name" (str rname)))
-        parser (sse/parser)
-        callback (fn [msg]
-                   (on-message msg))]
+        feed! (line-feeder on-message)]
     (http/stream-lines
      {:method :post :url url :headers hs :body (p/encode request)
       :client http
       :first-byte-ms first-byte-ms :idle-ms idle-ms
       :on-response (fn [status hds]
                      (when on-response (on-response status hds)))
-      :on-line (fn [line]
-                 (sse/feed! parser (str line "\n"))
-                 (loop []
-                   (when-let [event (sse/take-event! parser)]
-                     (when-let [msg (try (json/parse-string (:data event))
-                                         (catch Exception _ nil))]
-                       (callback msg))
-                     (recur))))})))
+      :on-line feed!})))
 
 (defn http-transport
   "Streamable HTTP 传输（传输层是 `im.ttalk.http`）。

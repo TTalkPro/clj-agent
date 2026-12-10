@@ -16,6 +16,7 @@
             [clojure.string :as str]
             [im.ttalk.agent.server.strings :refer [msg]]
             [im.ttalk.agent.server.agui.thread-store :as store]
+            [im.ttalk.agent.server.origin :as origin]
             [im.ttalk.agent.server.strings :as err]
             [im.ttalk.agent.server.http :as nh]))
 
@@ -25,24 +26,20 @@
   "预检放行的请求头（默认那串；宿主的 :allow-headers 并在后面，⛔ 不替换：CopilotKit 那几个头是它自己要发的）。"
   ["Content-Type" "Accept" "Authorization" "X-CopilotKit-Runtime-Client-GQL-Version" "x-copilotcloud-public-api-key"])
 
-(defn origin-allow
-  "白名单谓词（区分大小写，逐字比）。一个都不给 / 有 nil ⇒ 抛 `agui-registry/origin-allow-need-one`。"
-  [& origins]
-  (when (or (empty? origins) (some nil? origins))
-    (throw (err/error (msg :agui-registry/origin-allow-need-one) {:im.ttalk.agent.server/kind :argument})))
-  (let [s (set origins)] (fn [origin] (contains? s origin))))
+;; Origin 判定在 clj-agent-server-core 的 im.ttalk.agent.server.origin（MCP 端点也用，不能依赖 AG-UI）；这里原名保留
+(def ^{:arglists '([& origins])} origin-allow
+  "白名单谓词（区分大小写，逐字比）。一个都不给 / 有 nil ⇒ 抛 `agui-registry/origin-allow-need-one`。
+   同 `im.ttalk.agent.server.origin/origin-allow`。"
+  origin/origin-allow)
 
-(defn origin-any
-  "⚠️⚠️ 只给开发用（生产用 `origin-allow` 列白名单）。"
-  []
-  (constantly true))
+(def ^{:arglists '([])} origin-any
+  "⚠️⚠️ 只给开发用（生产用 `origin-allow` 列白名单）。同 `im.ttalk.agent.server.origin/origin-any`。"
+  origin/origin-any)
 
-(defn origin-ok?
-  "这个 Origin 放不放行：没有 Origin（curl / 服务端）⇒ 放行；没配谓词 ⇒ 拒；谓词抛 ⇒ 拒。"
-  [opts origin]
-  (cond (empty? origin) true
-        (nil? (:origin-allowed opts)) false
-        :else (try (boolean ((:origin-allowed opts) origin)) (catch Throwable _ false))))
+(def ^{:arglists '([opts origin])} origin-ok?
+  "这个 Origin 放不放行：没有 Origin（curl / 服务端）⇒ 放行；没配谓词 ⇒ 拒；谓词抛 ⇒ 拒。
+   同 `im.ttalk.agent.server.origin/origin-ok?`。"
+  origin/origin-ok?)
 
 (defn allow-headers-line
   "默认那串 + 宿主那串（大小写不敏感去重，保序）。⛔ 不写 *：带凭据时浏览器不认通配。"

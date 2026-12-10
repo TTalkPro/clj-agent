@@ -1,0 +1,26 @@
+{:paths ["src"]
+
+ :mvn/repos {"central" {:url "https://repo1.maven.org/maven2/"}
+             "clojars" {:url "https://repo.clojars.org/"}}
+
+ ;; HTTP 服务端的通用部分 + MCP 端点（designs/mcp-push-and-server-core.md §5）：路由、访问守卫、Origin、SSE、请求体上限、
+ ;; MCP Streamable HTTP 端点，外加 http-kit / Undertow 的流式垫片。**只依赖 clj-agent-mcp + ring-core**——
+ ;; 只要 MCP 端点的宿主（编辑器、桌面应用）不必拉 AG-UI / A2A / agent 运行时。clj-agent-server 依赖本模块，ns 名不变。
+ :deps {org.clojure/clojure {:mvn/version "1.12.6"}
+
+        ;; Ring SPEC 的数据约定 + 流式正文协议（StreamableResponseBody）；没有服务端
+        ring/ring-core {:mvn/version "1.15.6"}
+
+        ;; MCP 协议纯函数（连带零依赖的 clj-http：SSE 拼帧 im.ttalk.http.sse）
+        im.ttalk/clj-agent-mcp {:local/root "../clj-agent-mcp"}}
+
+ :aliases
+ {:dev {:extra-paths ["dev" "test"]}
+
+  ;; 起真服务端的测试用 Jetty 宿主（仅测试期）；http-kit / Undertow 只用来验 adapter 垫片（仅测试期）
+  :test {:extra-paths ["test"]
+         :extra-deps {lambdaisland/kaocha {:mvn/version "1.85.1342"}
+                      im.ttalk/clj-agent-server-jetty {:local/root "../clj-agent-server-jetty"}
+                      http-kit/http-kit {:mvn/version "2.8.0"}
+                      luminus/ring-undertow-adapter {:mvn/version "1.4.1"}}
+         :main-opts ["-m" "kaocha.runner"]}}}

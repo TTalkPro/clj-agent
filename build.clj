@@ -27,8 +27,8 @@
             [deps-deploy.deps-deploy :as dd]))
 
 ;; 版本在项目根算一次：git-count-revs 跟着 *project-root* 走，但全部模块同属一个
-;; 仓库、共用 0.9.<git-count> 逐提交对齐的版本方案，故不允许按模块各算各的。
-(def version (format "0.9.%s" (b/git-count-revs nil)))
+;; 仓库、共用 0.10.<git-count> 逐提交对齐的版本方案，故不允许按模块各算各的。
+(def version (format "0.10.%s" (b/git-count-revs nil)))
 
 (def ^:private scm-url "https://github.com/TTalkPro/clj-agent")
 
@@ -101,16 +101,23 @@
     ;; 第三方署名随 jar 发（Apache-2.0 §4：再分发须附许可证原文与 NOTICE）
     :extra-files ["LICENSE-codex.txt" "THIRD-PARTY-NOTICES.md"]
     :description "clj-agent Tools - workspace coding tools for agents (files / edit / apply_patch / exec / web_fetch)"}
+   ;; 0.10 拆出（designs/mcp-push-and-server-core.md §5）：通用 HTTP + MCP 端点，只依赖 mcp（+ http）与 ring-core。
+   ;; 必须排在 server / server-jetty 前面：它们的 :release override 要解析到它的同版本坐标
+   {:key :server-core
+    :lib 'im.ttalk/clj-agent-server-core
+    :dir "modules/clj-agent-server-core"
+    :override-libs ['im.ttalk/clj-http 'im.ttalk/clj-agent-mcp]
+    :description "clj-agent Server Core - Ring HTTP basics (routing / guard / origin / SSE / adapter shims) and the MCP Streamable HTTP endpoint with server push"}
    {:key :server
     :lib 'im.ttalk/clj-agent-server
     :dir "modules/clj-agent-server"
-    :override-libs ['im.ttalk/clj-http 'im.ttalk/clj-agent-core 'im.ttalk/clj-agent-client 'im.ttalk/clj-agent-mcp 'im.ttalk/clj-agent-agui 'im.ttalk/clj-agent-a2a]
-    :description "clj-agent Server - AG-UI, MCP and A2A HTTP endpoints as Ring handlers (routing / guard / SSE / adapter shims)"}
+    :override-libs ['im.ttalk/clj-agent-server-core 'im.ttalk/clj-http 'im.ttalk/clj-agent-core 'im.ttalk/clj-agent-client 'im.ttalk/clj-agent-mcp 'im.ttalk/clj-agent-agui 'im.ttalk/clj-agent-a2a]
+    :description "clj-agent Server - AG-UI and A2A HTTP endpoints as Ring handlers (depends on clj-agent-server-core for routing / guard / SSE / MCP)"}
    {:key :server-jetty
     :lib 'im.ttalk/clj-agent-server-jetty
     :dir "modules/clj-agent-server-jetty"
-    :override-libs ['im.ttalk/clj-agent-server 'im.ttalk/clj-http 'im.ttalk/clj-agent-core 'im.ttalk/clj-agent-client 'im.ttalk/clj-agent-mcp 'im.ttalk/clj-agent-agui 'im.ttalk/clj-agent-a2a]
-    :description "clj-agent Server Jetty - default Jetty 12 adapter/host for clj-agent-server"}])
+    :override-libs ['im.ttalk/clj-agent-server-core 'im.ttalk/clj-http 'im.ttalk/clj-agent-mcp]
+    :description "clj-agent Server Jetty - default Jetty 12 adapter/host for clj-agent-server-core / clj-agent-server"}])
 
 (def ^:private class-dir "target/classes")
 (def ^:private src-dirs ["src"])

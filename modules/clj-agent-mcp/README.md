@@ -32,7 +32,8 @@ legacy 语义继续保留；这不是一次破坏性替换。
 | `im.ttalk.agent.mcp.transport` | Streamable HTTP 与 stdio。**`(fn [msg] resp)` 也是合法传输** |
 | `im.ttalk.agent.mcp.client` | 双时代客户端：判时代、`tools/*`、`resources/*`、`prompts/*`、翻页 |
 | `im.ttalk.agent.mcp.tools` | MCP 工具 → clj-agent 内联工具（含 MCP Apps 的 UI 资源标记） |
-| `im.ttalk.agent.mcp.server` | 服务端：`handle-message` 纯函数 + stdio 循环 |
+| `im.ttalk.agent.mcp.server` | 服务端：`handle-message` 纯函数 + stdio 循环 + `serve-subscription!`（边取边写） |
+| `im.ttalk.agent.mcp.notifier` | 服务端推送的广播 hub：`tools-changed!` 等通知所有监听者（modern listen 流、legacy 推送流） |
 | `im.ttalk.agent.mcp.skills` | Skills 扩展（SEP-2640）的纯数据那一半：规范化、frontmatter、清单项、宿主侧校验 |
 
 ## 客户端
@@ -81,7 +82,8 @@ handler 决定答案，协议状态机由 client 完成：
 ### Subscriptions
 
 `mc/listen!` 返回 ack、server 接受的 filter、事件 stream 和显式 `close!`。
-HTTP 用 POST + SSE 长读；循环传输直接拿到 `srv/Subscription` record。
+HTTP 用 POST + SSE 长读（0.10 修好：之前把字符串喂给只收字节的分帧核，一帧都收不到、30s 后 ack 超时；
+现在流在 ack 之前结束 / 失败会立刻抛，非 2xx 带 `:status`）；循环传输直接拿到 `srv/Subscription` record。
 **没有自动重连**——2026 已删除 resume，静默重连会藏掉断点：
 
 ```clojure
@@ -130,11 +132,39 @@ server 用 `:cache-hints` 声明默认、按 operation 或按 resource URI 的
 同一个 `handle-message` **同时服务两种客户端**，靠请求自己的形状分流
 （带 modern `_meta` → 无状态语义；`initialize` → legacy 语义）。
 
-**HTTP 绑定不在模块里**（`design-principles` §2：web 服务端依赖不进库）。
-接线三步见 [`examples/mcp/server_example.clj`](../../examples/mcp/server_example.clj)：
+**HTTP 绑定不在模块里**（`design-principles` §2：web 服务端依赖不进库）。现成的 Ring 端点（含推送）在
+[clj-agent-server-core](../clj-agent-server-core/README.md) 的 `im.ttalk.agent.server.mcp`（只依赖本模块 + ring-core）。
+自己接的话，三步见 [`examples/mcp/server_example.clj`](../../examples/mcp/server_example.clj)：
 先 `check-headers`（三个标准头要与信封一致，`Mcp-Param-*` 还要与
 `x-mcp-header` 声明一致；不一致回 `-32020`）→ `handle-message`
-→ 通知返回 nil 时回 202 空体。
+→ 通知返回 nil 时回 202 空体；返回 `Subscription`（`subscriptions/listen`）时开一条流交给 `serve-subscription!`。
+
+### 推送（0.10）
+
+```clojure
+(require '[im.ttalk.agent.mcp.notifier :as notifier])
+
+(def hub (notifier/notifier))
+(def s (srv/server {:name "demo" :version "1" :tools [...] :notifier hub}))
+
+(notifier/tools-changed! hub)     ;; 通知所有监听者；回收到的个数
+(notifier/close-all! hub)         ;; 全部正常收尾（modern 流写 graceful close）
+```
+
+- `:notifier` 给了而没写 `:subscriptions`：缺省接受 `toolsListChanged`（有提示词 / 资源时再加对应几类），事件由 hub 供；
+  discover / initialize 的 capabilities 随之报 `listChanged`。modern 监听者只收订阅的类型，legacy 收全部。
+- `serve-subscription!` 边取边写：`(srv/serve-subscription! sub write! {:closed cf})`——先登记再写 ack、来一条写一条、
+  `cf` 完成（对端走了）即停、`write!` 回 `false` 视为对端走了。`srv/legacy-events` 给自己写传输的宿主开 legacy 推送。
+- `stdio-server!`：listen 流在虚拟线程上服务（读循环不被挡）；legacy 客户端 `initialize` 后直接推 hub 的通知。
+- legacy 的 `ping` 回 `{}`；modern 的 `ping` 是 `-32601`（2026-07-28 已删）。
+
+### 工具出错与日志
+
+- 缺省：工具抛异常 ⇒ `isError` 结果，只带**异常类名**（`:expose-error-messages? true` 才带消息），完整消息进日志。
+- `:on-tool-error (fn [{:keys [tool args exception ctx]}] …)`：回字符串 ⇒ 一块 text 的 isError 结果；回 map ⇒ 原样
+  （补 `isError`）；回 nil / 钩子自己抛 ⇒ 缺省。
+- `:log`：nil = timbre（缺省）；`false` = 不打；`(fn [level message data])` = 交给宿主（TUI 宿主别让 timbre 往终端打）。
+- handler 想自己组 `CallToolResult`：返回 `(srv/call-tool-result {"content" […] "isError" true})`，原样回给客户端。
 
 ## Skills 扩展（`io.modelcontextprotocol/skills`，SEP-2640）
 

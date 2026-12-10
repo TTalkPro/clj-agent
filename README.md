@@ -149,8 +149,9 @@ graph LR
 | `clj-agent-agui` | `im.ttalk/clj-agent-agui` | AG-UI 协议 + run/HTTP 解耦后台机制，依赖 core + client + mcp |
 | `clj-agent-a2a` | `im.ttalk/clj-agent-a2a` | A2A 1.0 协议（任务 / 存储与执行器 adapter / 端点 / 客户端），依赖 core + client + http |
 | `clj-agent-tools` | `im.ttalk/clj-agent-tools` | 编码工具集（files/edit/apply_patch/exec/web_fetch） |
-| `clj-agent-server` | `im.ttalk/clj-agent-server` | AG-UI + MCP + A2A HTTP 端点（Ring handler） |
-| `clj-agent-server-jetty` | `im.ttalk/clj-agent-server-jetty` | server 的 Jetty 12 宿主适配 |
+| `clj-agent-server-core` | `im.ttalk/clj-agent-server-core` | HTTP 通用部分（路由 / 守卫 / Origin / SSE）+ MCP 端点（含推送），只依赖 mcp + ring-core |
+| `clj-agent-server` | `im.ttalk/clj-agent-server` | AG-UI + A2A HTTP 端点（Ring handler），依赖 server-core |
+| `clj-agent-server-jetty` | `im.ttalk/clj-agent-server-jetty` | server-core / server 的 Jetty 12 宿主适配 |
 
 模块间依赖（core 先行，按此顺序构建/发布）：
 
@@ -165,8 +166,9 @@ clj-agent/
 │   ├── clj-agent-agui/         # AG-UI 后台机制，依赖 core + client + mcp + http
 │   ├── clj-agent-a2a/          # A2A 1.0，依赖 core + client + http
 │   ├── clj-agent-tools/        # 编码工具集，依赖 core + http
-│   ├── clj-agent-server/       # Ring handler（AG-UI + MCP + A2A 端点）
-│   └── clj-agent-server-jetty/ # Jetty 12 宿主适配
+│   ├── clj-agent-server-core/  # Ring 通用部分 + MCP 端点（含推送），依赖 mcp + ring-core
+│   ├── clj-agent-server/       # Ring handler（AG-UI + A2A 端点），依赖 server-core + agui + a2a
+│   └── clj-agent-server-jetty/ # Jetty 12 宿主适配，依赖 server-core
 ├── examples/              # 使用示例
 ├── docs/                  # 设计文档（索引见 docs/README.md；design-principles.md = 项目级硬约束，先读它）
 ├── docs/en/api/            # 公开 API 参考（英文，按模块分册）
@@ -957,7 +959,8 @@ bb jar           # 打包五个模块；bb jar core 只打一个
 bb install       # 装到本地 ~/.m2
 bb release       # 逐模块 clean → jar → install（发布前完整流程）
 bb deploy        # 推 Clojars（需 CLOJARS_USERNAME / CLOJARS_PASSWORD）
-bb version       # 当前版本号（0.4.<git-count-revs>）
+bb version       # 当前版本号（0.10.<git-count-revs>）
+bb jlink-check   # 按 scripts/jlink-modules.txt 造 jlink 运行时，在里面起 MCP 端点 + Jetty 冒烟
 
 bb repl                       # 带全部模块源码的 REPL
 bb repl simpleagent_examples  # 先加载某个 example 再进 REPL
@@ -965,7 +968,7 @@ bb repl simpleagent_examples  # 先加载某个 example 再进 REPL
 
 构建/发布本体在根 `build.clj`（tools.build），`bb` 只是入口——也可以直接
 `clojure -T:build jar :module core`。五个模块共用一份构建代码：同一套 pom-data、
-同一个 `0.4.<git-count>` 版本方案，靠 `b/set-project-root!` 切模块目录。
+同一个 `0.10.<git-count>` 版本方案，靠 `b/set-project-root!` 切模块目录。
 
 > **为什么 client/provider 打包前要先 install core**：它俩的 `deps.edn` 里 core 是
 > `{:local/root ".."}`，而 `write-pom` 写不出本地路径的合法 Maven 坐标——不处理的话

@@ -1,7 +1,11 @@
 # clj-agent-server-jetty
 
-[`clj-agent-server`](../clj-agent-server/README.md) 的**缺省 adapter**：Jetty 12（`ring/ring-jetty-adapter`）宿主——绑地址、
-挂 Ring 处理器或路由表、起、停、优雅停机。只有这个模块认识 Jetty；用别的 Ring 服务端就不要引它。
+[`clj-agent-server-core`](../clj-agent-server-core/README.md) / [`clj-agent-server`](../clj-agent-server/README.md) 的
+**缺省 adapter**：Jetty 12（`ring/ring-jetty-adapter`）宿主——绑地址、挂 Ring 处理器或路由表、起、停、优雅停机。只有这个模块认识
+Jetty；用别的 Ring 服务端就不要引它。
+
+0.10 起**只依赖 clj-agent-server-core**：对外提供 MCP 的宿主配它俩就够（不拉 AG-UI / A2A）；要 AG-UI / A2A 路由的再加
+clj-agent-server。裁剪运行时只要 `java.base,java.sql`（见 server-core 的 README）。
 
 ```clojure
 (require '[im.ttalk.agent.server.jetty :as jetty])

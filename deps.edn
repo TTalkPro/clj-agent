@@ -8,6 +8,7 @@
           "modules/clj-agent-agui/src"
           "modules/clj-agent-a2a/src"
           "modules/clj-agent-tools/src"
+          "modules/clj-agent-server-core/src"
           "modules/clj-agent-server/src"
           "modules/clj-agent-server-jetty/src"]
  :deps {org.clojure/clojure {:mvn/version "1.12.6"}
@@ -41,10 +42,11 @@
                                "modules/clj-agent-agui/test"
                                "modules/clj-agent-a2a/test"
                                "modules/clj-agent-tools/test"
+                               "modules/clj-agent-server-core/test"
                                "modules/clj-agent-server/test"
                                "modules/clj-agent-server-jetty/test"]
                  :extra-deps {lambdaisland/kaocha {:mvn/version "1.85.1342"}
-                              ;; 只给 clj-agent-server 的 adapter 垫片测试用（designs/server-module.md §1）
+                              ;; 只给 clj-agent-server-core 的 adapter 垫片测试用（designs/server-module.md §1）
                               http-kit/http-kit {:mvn/version "2.8.0"}
                               luminus/ring-undertow-adapter {:mvn/version "1.4.1"}}
                  :main-opts ["-m" "kaocha.runner"]}

@@ -17,7 +17,7 @@ cljdoc build exposes the same namespaces in its **API** tab.
 | [AG-UI](agui.md) | `im.ttalk/clj-agent-agui` | Run agents detached from HTTP requests and emit reconnectable events |
 | [MCP](mcp.md) | `im.ttalk/clj-agent-mcp` | Connect to MCP servers or expose agent tools through MCP |
 | [A2A](a2a.md) | `im.ttalk/clj-agent-a2a` | Expose an agent over Agent2Agent 1.0 or call remote A2A agents |
-| [Server](server.md) | `im.ttalk/clj-agent-server` | Serve AG-UI/MCP/A2A endpoints as Ring handlers or host them on Jetty |
+| [Server](server.md) | `im.ttalk/clj-agent-server-core`, `im.ttalk/clj-agent-server` | Serve MCP (with push), AG-UI and A2A endpoints as Ring handlers or host them on Jetty |
 | [Tools and HTTP](tools-and-http.md) | `im.ttalk/clj-agent-tools`, `im.ttalk/clj-http` | Give agents workspace/file capabilities or make standalone HTTP calls |
 
 ## Recommended reading order
