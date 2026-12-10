@@ -2,6 +2,52 @@
 
 本项目版本号形如 `0.x.<git-count>`（各模块同步）。本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织。
 
+## [0.10.0] - 2026-12-09（MCP 服务端推送与 clj-agent-server-core）
+
+minor 走到 `0.10`：MCP 服务端能推送了（HTTP 端点的 `subscriptions/listen` SSE 长流、legacy GET 推送流、stdio），
+补上 `ping` / `listChanged` / 工具出错钩子，修好客户端 HTTP `listen!`；通用 HTTP 与 MCP 端点拆成新模块
+`clj-agent-server-core`（只依赖 clj-agent-mcp + ring-core），Jetty 宿主只配它就能对外提供 MCP。各模块同步 `0.10.<git-count>`。
+
+总览：`designs/mcp-push-and-server-core.md`；任务 `tasks/MS-01.md`～`tasks/MS-08.md`。
+
+### ✨ 新增
+
+- **新模块 `im.ttalk/clj-agent-server-core`**：`im.ttalk.agent.server.{http,routing,guard,origin,sse,strings,mcp}` 与
+  `adapter.{http-kit,undertow}` 从 clj-agent-server 挪来（**ns 名不变**），只依赖 clj-agent-mcp（→ clj-http）与 ring-core。
+  clj-agent-server 依赖它，老用户无感；clj-agent-server-jetty 改依赖它（不再拉 AG-UI / A2A / agent 运行时）。
+- **MCP 广播 hub**（新 ns `im.ttalk.agent.mcp.notifier`）：`notifier` / `tools-changed!` / `prompts-changed!` /
+  `resources-changed!` / `resource-updated!` / `notify!` / `listener-count` / `close-all!`；server 新选项 `:notifier`
+  （缺省接受 toolsListChanged 等，事件由 hub 供）。modern 监听者只收订阅的类型，legacy 收全部。
+- **HTTP 端点推送**（`im.ttalk.agent.server.mcp`）：`subscriptions/listen` ⇒ `text/event-stream` 长流（ack → 事件 →
+  graceful close；心跳 `:heartbeat-ms` 缺省 15s，对端断开 / 停机 ⇒ 注销）；legacy（2025-11-25 及更早）GET 推送流
+  （有 hub、`Accept: text/event-stream`；否则 405 / 406）；`server` 参数可以是 `(fn [req] server)`（按请求现组）。
+- **stdio 推送**：`stdio-server!` 在虚拟线程上服务 listen 流（读循环不被挡），legacy 客户端 `initialize` 后直接推 hub 的通知。
+- **工具出错钩子与日志去向**：server 选项 `:on-tool-error`（宿主决定回什么）、`:log`（nil = timbre / false / 宿主函数——
+  TUI 宿主不再被 timbre 花屏）；`srv/call-tool-result`（handler 自己组的 CallToolResult 原样回）。
+- `server/legacy-events`、`server/capabilities` 的 `:legacy` arity、`protocol/method-names` 多四个通知名
+  （`:tools-list-changed` / `:prompts-list-changed` / `:resources-list-changed` / `:resources-updated`）。
+- `im.ttalk.agent.server.origin`：`origin-allow` / `origin-any` / `origin-ok?`（原在 `agui.http`，那里的同名 var 保留）+
+  新 `origin-loopback`（只放 `http(s)://` 回环名）。
+- **jlink 清单与冒烟**：Jetty + MCP 端点在裁剪运行时里只要 `java.base,java.sql`（`scripts/jlink-modules.txt`）；
+  `bb jlink-check` 造运行时并跑 `scripts/jlink_smoke.clj`，CI 新 `jlink` job。
+
+### 🐛 修复
+
+- **客户端 HTTP `listen!` 收不到任何帧**：`transport/stream-listen!` 把字符串交给只收 byte[] 的 `sse/feed!`，异常被流吞掉，
+  30s 后报「ack 超时」。现在转 UTF-8 字节；流在 ack 之前结束 / 失败立刻抛（非 2xx 带 `:status`），不再干等。
+- **`serve-subscription!` 攒完整个事件序列才写**（无限序列永远不写）：改成边取边写，新 arity 带 `:closed` 结束信号；
+  `stdio-server!` 收到 `Subscription` 不再把 record 当响应编码。
+- 客户端回环 `listen!` 的 `close!` 现在会结束 server 侧阻塞的事件源。
+
+### 🔧 行为细节
+
+- legacy（无 `_meta`）的 `ping` 回 `{}`（原来 `-32601`）；modern 的 `ping` 仍是 `-32601`（2026-07-28 已删）。
+- 有推送能力时 `server/discover` / `initialize` 的 capabilities 多报 `listChanged`（tools / prompts / resources）。
+- ⚠️ `clj-agent-server-jetty` 不再传递依赖 clj-agent-server（AG-UI / A2A）：用 AG-UI / A2A 路由的项目要显式依赖
+  clj-agent-server（Keelson / 锦书 / 观澜已经是这样）。
+- `:subscriptions` 的 `:events` 参数多一个 `:closed` 键；`serve-subscription!` 的 `write!` 回 `false` 视为对端已走。
+- MCP 端点的预检 `Access-Control-Allow-Methods` 多了 GET，允许头多了 `Last-Event-ID`。
+
 ## [0.9.0] - 2026-12-07（A2A 1.0 与借鉴 Spring AI 2.1）
 
 minor 走到 `0.9`：新增 A2A 1.0 模块，并对照 Spring AI 2.1 GA / Spring AI Agent 0.8
