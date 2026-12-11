@@ -2,6 +2,14 @@
 
 本项目版本号形如 `0.x.<git-count>`（各模块同步）。本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织。
 
+## [Unreleased]
+
+### 🐛 修复
+
+- **AG-UI runtime：`start-run!` / `resume-run!` 真正「立刻返回」**（观澜反馈 `feedbacks/2026-12-10-chartroom-start-run-runs-inline.md`）：
+  原来 `dispatch` 在调用线程上调 `chat-async`，模型 / store 的 deferred 在挂延续之前就完成时，整轮（连工具、委派等子 agent）
+  都在调用线程上跑完——HTTP 请求线程被占一整轮，调用方也拿不到句柄去 stop。现在发起丢到虚拟线程上（装配与 `:run/started` 仍在锁内）。
+
 ## [0.10.0] - 2026-12-09（MCP 服务端推送与 clj-agent-server-core）
 
 minor 走到 `0.10`：MCP 服务端能推送了（HTTP 端点的 `subscriptions/listen` SSE 长流、legacy GET 推送流、stdio），

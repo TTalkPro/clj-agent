@@ -1,9 +1,11 @@
 (ns im.ttalk.agent.agui.runtime-test
   "runtime 的行为契约（docs/agent-runtime-design.md §9.6 测试清单）。"
   (:require [clojure.test :refer [deftest is testing]]
+            [im.ttalk.agent.async :as async]
             [im.ttalk.agent.agui.runtime :as rt]
             [im.ttalk.agent.agui.support :as sup]
             [im.ttalk.agent.memory :as memory]
+            [im.ttalk.agent.chat-model :as cm]
             [im.ttalk.agent.simple-agent :as agent]
             [im.ttalk.agent.tool :refer [deftool]]))
 
@@ -382,3 +384,44 @@
         (is (empty? (rt/conversations r)))
         (is (nil? (rt/run-status r "c1"))))
       (rt/shutdown! r))))
+
+;; ── start-run! 离开调用线程（观澜 2026-12-10 反馈 chartroom-start-run-runs-inline）──────────
+;; 模型调用的 deferred 在延续挂上去之前就完成了（桩、本地小模型、恰好很快的端点）⇒ CompletableFuture 在挂延续的
+;; 那根线程上当场续。修之前：整轮（连第一轮的工具调用）都在调 start-run! 的线程上跑，工具卡着 ⇒ start-run! 不返回。
+;; 平时这是个竞态（虚拟线程上的那一步恰好跑得比挂延续快，观澜压测 112 遍才撞一次）⇒ 这里把 `async/vthread` 与
+;; 模型的两个异步入口换成「当场同步调完、回已完成的 deferred」，竞态变成必然。
+;; ⚠ start-run! 放在 future 里调、带上限地等 —— 回归时这条测试是**红**，⛔ 不把整套测试吊死。
+
+(def ^:private inline-gate (atom nil))
+
+(deftool inline-gated
+  "卡在闸门上，测试放行后才返回"
+  [[label :string "记号"]]
+  (when-let [g @inline-gate] (deref g 60000 nil))
+  (str "放行 " label))
+
+(deftest start-run-returns-off-caller-thread-test
+  (testing "模型 deferred 已完成 + 第一轮工具卡住 ⇒ start-run! 仍立刻返回（不在调用线程上跑整轮）"
+    ;; 平时 chat-async 的第一步（heal：读 store）丢进虚拟线程，它若在延续挂上去之前就完成，后面整轮就在挂延续的线程上当场续。
+    ;; 把 `async/vthread` 换成「当场跑完、回已完成的 deferred」⇒ 这个竞态每次都输；模型调用的兜底同理。
+    (with-redefs [async/vthread (fn [thunk] (async/completed (thunk)))
+                  cm/call-async* (fn [m req] (async/completed (cm/call m req)))
+                  cm/stream-call-async* (fn [m req on-token] (async/completed (cm/stream-call m req on-token)))]
+      (let [gate (promise)
+            _ (reset! inline-gate gate)
+            r (sup/runtime {:provider (sup/provider [(tool-call-response "tc1" "inline-gated" {:label "A"})
+                                                     {:text "收尾"}])
+                            :tools [#'inline-gated]})
+            c (sup/collector)
+            _ (rt/subscribe r "c1" {:on-event (:on-event c)})
+            started (future (rt/start-run! r "c1" "跑"))
+            res (deref started 3000 ::timeout)]
+        (try
+          (is (not= ::timeout res) "工具还卡着，start-run! 就该返回了")
+          (is (= :started (:status res)))
+          (is (sup/wait-for #(some #{:tool/started} ((:types c)))) "工具确实开始跑了（卡在闸门上）")
+          (finally (deliver gate true)))
+        (is (sup/wait-for #(sup/terminal-event ((:events c)))))
+        (is (= :run/finished (:type (sup/terminal-event ((:events c))))))
+        (is (not= :timeout (deref started 5000 :timeout)))
+        (rt/shutdown! r)))))
