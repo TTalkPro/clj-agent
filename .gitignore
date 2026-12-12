@@ -53,6 +53,9 @@ Thumbs.db
 # Browser automation artifacts (playwright MCP)
 .playwright-mcp/
 
+# Marketing drafts stay local; they are not release artifacts
+/promotions/
+
 # Node.js / JavaScript examples
 node_modules/
 .next/
