@@ -230,7 +230,7 @@
 | [G-06](tasks/G-06.md) | 线程元数据持久化 | ✅ |
 | [G-07](tasks/G-07.md) | 入参校验与 HTTP 面补齐 | ✅ |
 | [G-08](tasks/G-08.md) | 事件存储可替换挂点（EventStore） | ✅ |
-| [G-09](tasks/G-09.md) | `stop-semantics-test` 间歇失败：加诊断（待复现） | 🟡 |
+| [G-09](tasks/G-09.md) | `stop-semantics-test` 间歇失败：诊断并消除时序依赖 | ✅ |
 
 ## 新模块 clj-agent-tools（[tools-module.md](designs/tools-module.md)）
 

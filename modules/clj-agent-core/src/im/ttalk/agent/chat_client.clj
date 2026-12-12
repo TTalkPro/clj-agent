@@ -42,7 +42,8 @@
             [im.ttalk.agent.context :as ctx]
             [im.ttalk.agent.model.error :as err]
             [im.ttalk.agent.tool :as tool]
-            [im.ttalk.agent.tool-registry :as registry]))
+            [im.ttalk.agent.tool-registry :as registry]
+            [im.ttalk.agent.tool-schema :as ts]))
 
 (set! *warn-on-reflection* true)
 
@@ -193,8 +194,19 @@
         ;; ToolRequest 组装 / filter 链 / 返回值拆包三段完全共用
         body (if-let [inline-handler (get (:inline-handlers reg) fn-key)]
                (fn [req]
-                 (try
-                   (let [raw (inline-handler (:args req) (:context req))
+                 ;; 内联 / MCP 工具：调用前按外来 schema 走同一引擎校验（fail-open，
+                 ;; 编译不出 schema 的工具 :args-explainer 为 nil → 不校验、原样放行）
+                 (if-let [lines (when-let [explain (:args-explainer tmeta)]
+                                 (-> (explain (or (:args req) {}))
+                                     ts/explain->lines
+                                     seq))]
+                   {:result (str "错误: 参数校验失败（" (count lines) " 处）：\n- "
+                                 (clojure.string/join "\n- " lines)
+                                 "\n请按工具的参数 schema 修正后重试。")
+                    :error  {:class :semantic
+                             :message (clojure.string/join "; " lines)}}
+                   (try
+                     (let [raw (inline-handler (:args req) (:context req))
                          [res writes] (if (and (map? raw) (contains? raw :writes))
                                         [(:result raw) (:writes raw)]
                                         [raw nil])]
@@ -208,7 +220,7 @@
                         ;; 别的键（`:subagent-suspended` 靠 `:spawn-id` 找到停着的
                         ;; 那个子 agent）。只留 class/message 的话信息在这里就断了
                         :error  (cond-> {:class class :message message}
-                                  (ex-data t) (assoc :data (ex-data t)))}))))
+                                  (ex-data t) (assoc :data (ex-data t)))})))))
                (let [tool-var (get (:tool-vars reg) fn-key)]
                  (fn [req]
                    (let [exec (try (tool/invoke tool-var (:args req) (:context req))

@@ -82,7 +82,10 @@
   "MCP 工具 → 内联工具 map。
 
    `:parameters` 直接用 server 给的 `inputSchema`（JSON Schema 2020-12）——
-   不翻译、不校验：翻译一遍只会引入我们自己的 bug，而模型看的就是这份 schema。
+   **不翻译**（翻译一遍只会引入我们自己的 bug，而模型看的就是这份 schema）。
+   调用前由框架经 fail-open 桥校验（`tool-schema/json-schema->malli`）：认识的关键字
+   进 Malli，不认识的构造（`$ref` / `anyOf` …）降级为 `:any`，编译失败则该工具不校验——
+   第三方 schema 再怪也不会误拒合法调用或炸装配期。
 
    描述里追加 `[UI Resource: …]` 与上游一致：这是给**模型**的提示——「这个工具会
    画出一块界面」，它据此决定要不要再啰嗦一遍结果。"

@@ -93,10 +93,85 @@ Common tool metadata keys:
 | `:return-direct true` | Return the tool result as the final answer |
 | `:retry policy` | Opt into idempotent retry behavior |
 | `:context true` | Add a read-only context argument to the function |
+| `:args-schema schema` | Validate args with Malli before the body runs |
 
 Parameter types are `:string`, `:int`, `:float`, `:boolean`, `:array`, and
-`:object`. Arguments are fully validated against the generated JSON Schema before
-the function is invoked.
+`:object`. Before the function is invoked, args go through **boundary coercion**
+and Malli validation (single engine, see `docs/tool-schema-design.md`):
+
+| Declaration | Accepts | Becomes | Rejected |
+|---|---|---|---|
+| `:int` | `3`, `"3"`, `"3.0"` | `Long` | `"3.5"`, `"abc"`, `3.5` |
+| `:number` | numbers, `"3.5"` | `Double` | `"abc"` |
+| `:boolean` | booleans, `"true"` / `"false"` | boolean | `"maybe"`, `1` |
+| `:string` | strings | unchanged | numbers (not converted) |
+
+Coercion applies to **top-level parameters only** (nested objects/arrays are not
+deep-coerced); `nil` counts as "not provided"; unknown keys are preserved. The tool
+body receives the coerced values — **do not `parse-long` an `:int` parameter**, it is
+already a number.
+
+### Malli `:args-schema`
+
+Parameter declarations are projected into the runtime Malli schema automatically
+(`:enum` / `:minimum` / nested `:properties` all apply). Add `:args-schema` only for
+what declarations cannot express: predicates, cross-field rules. The author schema is
+composed with the generated one (`[:and generated author]`) and compiled at namespace
+load time; invalid args are reported before the tool body runs:
+
+```clojure
+(deftool book-flight
+  "Book a flight."
+  [[city :string "City"]
+   [days :int "Days ahead" :default 1]]
+  {:args-schema [:map
+                 [:city [:and :string [:re #"^[A-Za-z]+$"]]]
+                 [:days [:and :int [:> 0] [:<= 30]]]]}
+  (str city " " days))
+
+(tool/invoke #'book-flight {:city "123" :days "3"})
+;; => {:success false
+;;     :error "参数校验失败（1 处）：\n- city: should match regex（实为 \"123\"）\n请按工具的参数 schema（含 :args-schema）修正后重试。"}
+;; :days "3" is coerced to 3 first and passes.
+```
+
+- Declared constraints are generated into the runtime schema — the author schema
+  cannot loosen them (intersection semantics).
+- Validation sees args with `:default` values filled in, so defaulted parameters can
+  stay required in the schema.
+- Generated errors are Chinese (`city: 应为字符串（实为 1）`); errors from the author
+  schema fall back to Malli's own messages — authorship stays with the author.
+- Inline tool maps (delegate tools, MCP, A2A) are validated too: their JSON Schema
+  goes through a **fail-open bridge** (`tool-schema/json-schema->malli`). Recognized
+  keywords compile into Malli; unknown constructs (`$ref`, `anyOf`, `oneOf`, `allOf`,
+  `format`, …) degrade to `:any` — never guessed, so a legal call is never rejected.
+  A schema that cannot be compiled simply disables validation for that tool (build
+  time never throws). Validation reads the args; the handler still receives them
+  unchanged.
+
+### Wire dialects (`im.ttalk.agent.tool-dialect`)
+
+The same JSON Schema can be projected into a provider dialect **without touching
+validation** (pure JSON → JSON):
+
+```clojure
+(require '[im.ttalk.agent.tool-dialect :as dialect])
+
+(dialect/transform {:type "object" :properties {:city {:type "string"}}}
+                   :openai-strict)
+;; => {:type "object", :properties {:city {:type "string"}},
+;;     :required ["city"], :additionalProperties false}
+```
+
+| Profile | Transform |
+|---|---|
+| `:default` | Identity (Claude-like wide dialect) |
+| `:openai-strict` | `additionalProperties:false` everywhere, `required` = all keys, `oneOf → anyOf`, `allOf` merged in place, local `$ref` unraveled |
+| `:gemini` | Uppercase `type`, `[x "null"]` → `nullable: true` |
+
+Hardening (mirrors OpenAI's `strict_schema.py`): node budget 100000 / depth limit
+100, recursive or external `$ref` → error, **open object → error** (an explicit
+`additionalProperties` other than `false` is never silently rewritten).
 
 ## Filters
 

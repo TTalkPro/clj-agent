@@ -31,6 +31,7 @@
 | 文档 | 讲什么 |
 |---|---|
 | [`agent-runtime-design.md`](agent-runtime-design.md) | **新建 `clj-agent-agui` 模块**：借鉴 CopilotKit runtime 的「run 与 HTTP 请求解耦」机制并原生实现（会话注册表 + 有界事件缓冲 + `:seq` 偏移续传 + 跨请求 stop/resume），从而不需要它的 remote agent。§6 是**对现有框架的强化清单**（框架侧只有 `resume` 收不到 `:on-token`/`:cancel-token` 一处必须改），§7 是**能力缺口清单**（真缺的只有跨 run 共享状态；前端工具是既有 HITL 词汇的一个用法）。**也是一份「抄一半」的记录**：事件折叠 / 事件日志持久化 / Runner 协议 / 全局单例 / hooks 逐条否决并记明重启条件 |
+| [`tool-schema-design.md`](tool-schema-design.md) | **工具参数 schema 的 1.0 重构**：单源双投影（参数声明 → JSON Schema 给模型 + Malli 给运行时）+ 单一校验引擎（`tool-args` 退役）+ 边界强转（模型给的 `"3"` 进工具体前转成 `3`）+ wire 方言层（`:openai-strict` / `:gemini`）+ 外来 schema 的 fail-open 桥。含 5 条否决记录与 3 条教训 |
 ## 已实施（专题 / 重构记录）
 
 | 文档 | 讲什么 |

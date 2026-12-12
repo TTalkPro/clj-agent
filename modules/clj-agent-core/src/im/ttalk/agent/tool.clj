@@ -10,7 +10,7 @@
    支持参数约束: [名称 类型 描述 :enum [..] :pattern \"..\" :minimum 1 :maximum 9
                  :min-length n :max-length n :items {:type \"string\"} :min-items n :max-items n
                  :properties {…} :required [..] :additional-properties false]
-                 （进 input_schema，模型看得到；调用前按 schema 完整校验，见 tool-args）
+                 （进 input_schema，模型看得到；调用前由同一份声明生成的 Malli schema 校验）
    对象参数的属性表可写成 [[名称 schema] …] 键值对 vector——**保序**，字段多于 8 个时用这个写法
    （map 字面量多于 8 键会被 Clojure reader 变成 hash map，键序不再跟源码文本一致）。
    数组条目的对象（`:items {:type \"object\" :properties …}`）与更深的嵌套对象都吃同一套写法。
@@ -21,6 +21,21 @@
    支持只读 context: {:context true}
    支持串行标记: {:serial true}（副作用工具，批内并行时整批退化为按序执行）
    支持直接返回: {:return-direct true}（结果即最终答案，不再回灌 LLM）
+   支持 Malli 参数校验: {:args-schema [:map [:city :string] …]}（见下）
+
+   **Malli args-schema（可选）**：声明后，经 `tool/invoke`（即 chat-client 的调用路径）
+   调用工具时，先在**函数体执行之前**做**边界强转 + Malli 校验**；不合法直接把
+   「哪一处、期望什么、实为什么」回给模型，函数体根本不会被调用。
+   - schema 在**命名空间加载期**编译成 validator / explainer（AOT 一致，调用期零编译开销）；
+   - 与参数声明生成的运行时 schema 用 `[:and …]` 合成（同一条 explain 流）：声明里的
+     `:enum` / `:minimum` / 嵌套 `:properties` 等约束自动生效，作者 schema 只需补声明
+     表达不了的约束（谓词、跨字段）；
+   - 校验的是「补上 `:default` 之后的参数」，所以带默认值的参数在 schema 里照常写必填；
+   - **边界强转**（1.0）：模型给的 `\"3\"` 在校验前转成 `3`，工具体拿到的是**声明类型的
+     干净值**（`:int` → long、`:number` → double、`:boolean` → boolean）。只转顶层参数，
+     嵌套对象/数组内部不深转；nil 视同未给；未知键原样保留。
+   - 工具体里不要再对已声明 `:int` / `:number` 的参数做 `parse-long` 之类的防御性解析——
+     拿到的已经是数值（1.0 破坏性变更，见 docs/tool-schema-design.md §6.4）。
 
    状态读写（Tool 阶段 MapReduce 契约，见 docs/agent-loop-concurrency-design.md §9）：
    - 读：{:context true} 工具收到只读的轮初 context 快照（ctx 变量自动绑定）
@@ -50,6 +65,16 @@
      {:sensitive true}
      (io/delete-file path))
 
+   ;; Malli 运行时校验（比参数声明的 JSON Schema 更强：谓词、跨字段约束、精确报错）
+   (deftool book-flight
+     \"订机票\"
+     [[city :string \"城市\"]
+      [days :int \"提前天数\" :default 1]]
+     {:args-schema [:map
+                    [:city [:and :string [:re \"^[A-Za-z]+$\"]]]
+                    [:days [:and :int [:> 0] [:<= 30]]]]}
+     (str city \" \" days))
+
    ;; 带 tags 的工具
    (deftool get-weather
      \"获取天气\"
@@ -74,7 +99,8 @@
      (str (java.time.LocalDateTime/now)))"
   (:require [clojure.string]
             [im.ttalk.agent.model.error :as err]
-            [im.ttalk.agent.tool-args :as tool-args]))
+            [im.ttalk.agent.tool-schema :as ts]
+            [malli.core :as m]))
 
 (set! *warn-on-reflection* true)
 
@@ -253,7 +279,7 @@
    :input_schema (params->json-schema parsed-params)})
 
 (defn tool-meta
-  "运行时构建 deftool 的元数据片段：{:tool/schema … :tool/params […]}
+  "运行时构建 deftool 的元数据片段：{:tool/schema … :tool/params […] :tool/args-* …}
 
    **为什么不能把 schema 当常量**：deftool 过去把 schema 作为常量塞进 var 元数据。
    AOT 编译时 Clojure 会把常量 map 重建（>8 键即 PersistentHashMap），参数声明顺序
@@ -266,12 +292,62 @@
    - fn-name:     工具名（keyword）
    - description: 工具描述
    - params:      参数声明向量（用户写法；参数名是符号）
+   - args-schema: (可选) 作者 Malli schema——与参数声明生成的运行时 schema
+                  `[:and …]` 合成后，**加载期**编译成 validator / explainer，
+                  非法的 schema 当场抛（fail fast），不等到第一次调用
+   - defaults:    (可选) `{kw 默认值}`——带 :default 的参数，校验前补进去
+                  （只影响校验输入；工具体收到的仍是强转后的 args，
+                  `:default` 照旧由解构 `:or` 补）
 
-   返回: {:tool/schema … :tool/params […]}"
-  [fn-name description params]
-  (let [parsed (mapv parse-param params)]
-    {:tool/schema (build-tool-schema fn-name description parsed)
-     :tool/params parsed}))
+   返回: {:tool/schema … :tool/params […] :tool/args-schema … :tool/args-validator …}"
+  ([fn-name description params]
+   (tool-meta fn-name description params nil nil))
+  ([fn-name description params args-schema]
+   (tool-meta fn-name description params args-schema nil))
+  ([fn-name description params args-schema defaults]
+   (let [parsed (mapv parse-param params)
+         ;; 单源双投影（§3.4）：声明生成的运行时 schema 与作者 schema 合成，
+         ;; 作者 schema 不能放宽声明里的约束
+         runtime-schema (ts/compose-schema
+                          (ts/params->malli-schema parsed)
+                          args-schema)]
+     (cond-> {:tool/schema (build-tool-schema fn-name description parsed)
+              :tool/params parsed
+              :tool/runtime-schema runtime-schema
+              :tool/args-validator (m/validator runtime-schema)
+              :tool/args-explainer (m/explainer runtime-schema)
+              :tool/defaults defaults}
+       args-schema (assoc :tool/args-schema args-schema)))))
+
+;;; ============================================================
+;;; Malli args-schema：调用前校验（deftool 选项 :args-schema）
+;;; ============================================================
+
+(defn- malli-args-check
+  "声明了 `:args-schema` 的工具：**强转 → 补默认值 → 合成 schema 校验**（§3.2 §3.4）。
+
+   返回 {:valid … :errors […] :args 强转后的 map}。强转失败时不跑 schema——
+   报的是「应为整数（实为 \"3.5\"）」这种更精确的边界错误。"
+  [m args]
+  (let [{coerced :args coerce-errors :errors}
+        (ts/coerce-args (:tool/params m) (or args {}))
+        ;; `:default nil` 是「可选、但无默认值」的惯用写法——nil 默认值不参与 merge，
+        ;; 否则会给可选条目塞进一个 nil 值，被类型 schema 误拒。
+        ;; 显式 null 已被 coerce-args 视同未给（丢掉），故直接 merge 默认值即可。
+        defaults (into {} (remove (comp nil? val)) (:tool/defaults m))
+        effective (merge defaults coerced)]
+    (cond
+      (seq coerce-errors)
+      {:valid false :errors coerce-errors :source :malli :args coerced}
+
+      ((:tool/args-validator m) effective)
+      {:valid true :errors [] :source :malli :args coerced}
+
+      :else
+      {:valid false
+       :errors (ts/explain->lines ((:tool/args-explainer m) effective))
+       :source :malli
+       :args coerced})))
 
 ;;; ============================================================
 ;;; deftool 宏
@@ -304,6 +380,9 @@
    生成的 var 元数据:
    - :tool/schema    Anthropic 格式 tool schema（**加载期**构造，eval / AOT 一致）
    - :tool/params    参数定义列表
+   - :tool/args-schema     Malli schema（仅当声明了 :args-schema）
+   - :tool/args-validator  加载期编译的 Malli validator（调用前校验，见 validate-args）
+   - :tool/args-explainer  加载期编译的 Malli explainer（出错时取逐条人话）
    - :tool/sensitive 是否为敏感工具
    - :tool/serial    是否串行工具（批内并行时整批退化）
    - :tool/timeout   超时毫秒（可选）。经 chat-client 调用时**开箱即生效**（缺省不超时；
@@ -320,7 +399,7 @@
   (let [;; 分离选项 map 和函数体
         [opts body] (if (and (map? (first body))
                              (some #{:sensitive :timeout :category :context :tags :serial :retry
-                                     :return-direct}
+                                     :return-direct :args-schema}
                                    (keys (first body))))
                       [(first body) (rest body)]
                       [{} body])
@@ -336,6 +415,9 @@
         or-map (into {} (for [{:keys [name default required]} parsed-params
                               :when (not required)]
                           [(symbol (clojure.core/name name)) default]))
+        ;; 同一份默认值的 keyword 版：Malli 校验前补进去（只影响校验输入）
+        kw-defaults (into {} (for [[k v] or-map]
+                               [(keyword (clojure.core/name k)) v]))
         ;; 是否需要 context
         needs-context? (:context opts)
         ;; 生成参数符号
@@ -410,7 +492,12 @@
            merge
            (im.ttalk.agent.tool/tool-meta ~(keyword fn-name)
                                             ~description
-                                            '~params))))))
+                                            '~params
+                                            ;; Malli schema 是代码（可含谓词 / 正则），
+                                            ;; 在**加载期**求值并编译——与参数声明
+                                            ;; 按数据引号传递不同
+                                            ~(:args-schema opts)
+                                            ~kw-defaults))))))
 
 ;;; ============================================================
 ;;; Tool Var 元数据查询
@@ -581,20 +668,28 @@
 ;;; ============================================================
 
 (defn validate-args
-  "按 var 元数据中的 input_schema **完整**校验工具参数（type / enum / pattern /
-   min·max / minLength / items / required …，一次报全，见 `tool-args`）。
+  "调用前校验工具参数（`deftool` 工具由 `invoke` 自动执行）——**单引擎**：
+  **边界强转 → Malli schema 校验**（见 `im.ttalk.agent.tool-schema`）。
+
+   - 运行时 schema 由参数声明**生成**，声明里的 `:enum` / `:minimum` / 嵌套
+     `:properties` 约束自动生效；
+   - 作者 `:args-schema`（可选）与生成 schema 合成，只补声明表达不了的约束
+     （谓词、跨字段），不能放宽声明；
+   - 校验的是补上 `:default` 之后的参数；
+   - 非 `deftool` var（无运行时 schema）不校验，原样放行。
 
    参数:
    - v:    tool function 的 var 引用
    - args: 参数 map
 
    返回:
-   {:valid bool :errors [string]}——每处错误一行（带路径与期望）"
+   {:valid bool :errors [string] :source :malli|:none :args map}
+   ——每处错误一行（带路径与期望）；`:args` 是**强转后**应传给工具体的参数"
   [v args]
-  (let [errors (tool-args/validate (:input_schema (get-schema v)) args)]
-    (if (empty? errors)
-      {:valid true :errors []}
-      {:valid false :errors (tool-args/error-lines errors)})))
+  (let [m (meta v)]
+    (if (:tool/args-validator m)
+      (malli-args-check m (or args {}))
+      {:valid true :errors [] :source :none :args (or args {})})))
 
 (defn invoke
   "执行 tool function 并返回标准结果
@@ -612,12 +707,14 @@
    (invoke v args nil))
   ([v args context]
    ;; 先按 schema 校验必填参数：LLM 漏传时给出明确错误，而非进入函数体以 NPE 炸出
-   ;; （:default 参数不在 required 中，不受影响）。
-   (let [{:keys [valid errors]} (validate-args v (or args {}))]
+   ;; （:default 参数不在 required 中，不受影响）。声明了 :args-schema 的工具
+   ;; 在这里同时完成**边界强转**——工具体拿到的是声明类型的干净值。
+   (let [{:keys [valid errors args]} (validate-args v (or args {}))]
      (if-not valid
        {:success false
-        :error (str (clojure.string/join "; " errors)
-                    "。请按工具的参数 schema 修正后重试。")}
+        :error (str "参数校验失败（" (count errors) " 处）：\n- "
+                    (clojure.string/join "\n- " errors)
+                    "\n请按工具的参数 schema（含 :args-schema）修正后重试。")}
        (try
          (let [f (var-get v)
                needs-ctx? (context-tool? v)

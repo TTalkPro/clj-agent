@@ -20,7 +20,7 @@
 | R-05 | 声明式审批策略 + 会话审批缓存 | client `im.ttalk.agent.approval` | 纯函数 → gate / `:tool` filter | 不配 |
 | R-06 | 审批链 + 拒绝熔断 + 审批超时 | 同上 | 审批者组合子 | 不配 |
 | R-07 | 模型审阅者 | client `im.ttalk.agent.approval.model` | 审批者 | 不配 |
-| R-08 | 按 schema 完整校验工具参数 | core `im.ttalk.agent.tool-args` + `tool.clj` | 内建（var 工具） | **开**（见 §8 兼容性） |
+| R-08 | 按 schema 完整校验工具参数 | core `im.ttalk.agent.tool-args` + `tool.clj`（**1.0 已退役**：改为参数声明→Malli 单引擎 `im.ttalk.agent.tool-schema`，见 `../docs/tool-schema-design.md`） | 内建（var 工具） | **开**（见 §8 兼容性） |
 | R-09 | 收尾闸门 | core `im.ttalk.agent.filter` | `:turn` filter（推广 validation） | 不挂 |
 | R-10 | 分层指令文件 | core `im.ttalk.agent.filter.instructions` | `:chat` filter | 不挂 |
 | R-11 | 生命周期事件 + 指标 | client `im.ttalk.agent.events` + react | `:on-event` 回调 | 不配 |

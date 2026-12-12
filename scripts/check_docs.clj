@@ -72,6 +72,8 @@
    "im.ttalk.agent.client"        "已改名 im.ttalk.agent.simple-agent（2026-08-25）"
    "build-kernel"                 "已改名 build-chat-client（2026-08-25）"
    "create-service"               "已改名 create-chat-model（2026-08-25）"
+   ;; 2026-12-12 工具参数 Schema 1.0 重构：运行时校验统一走 Malli 单引擎。
+   "im.ttalk.agent.tool-args"     "2026-12-12 退役：参数校验统一走 im.ttalk.agent.tool-schema（声明→Malli，tool/invoke 自动执行）；见 docs/tool-schema-design.md"
    ;; 2026-08-25 第二轮：对齐 Spring AI / beamai 的分层（ChatRequest/ChatResponse
    ;; 类型化、ChatModel 体系 + 重试上移、ChatClient 拆分 + Facade）。
    ;; 注 1：搬了家但没删的（tool-meta / filter-hooks / find-function …）不登记——

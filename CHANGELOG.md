@@ -1,14 +1,42 @@
 # Changelog
 
-本项目版本号形如 `0.x.<git-count>`（各模块同步）。本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织。
+本项目版本号形如 `1.0.<git-count>`（各模块同步）。本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织。
 
 ## [Unreleased]
 
+### ✨ 新增
+
+- **工具参数 Schema 1.0 重构（TS-01 / TS-02 落地）**：参数声明成为唯一事实源，
+  **单源双投影**——wire 侧仍是手写 JSON Schema（保序、description 不退化），运行时侧由
+  新 ns `im.ttalk.agent.tool-schema` 把同一份声明投影成 Malli schema（`docs/tool-schema-design.md`）。
+  - **边界强转（破坏性变更）**：声明了 `:args-schema` 的工具，调用前把模型给的 `"3"` 转成 `3`
+    （`:int`→Long、`:number`→Double、`:boolean`→boolean），**工具体收到的是声明类型的干净值**；
+    工具体里对已声明 `:int` / `:number` 参数的防御性 `parse-long` 会抛异常，需删除（迁移指南 §6.4）；
+  - `:args-schema` 与声明生成的 schema 用 `[:and …]` 合成：声明里的 `:enum` / `:minimum` /
+    嵌套 `:properties` 约束自动生效，作者 schema 只补谓词与跨字段约束，且不能放宽声明；
+  - 错误消息随 schema 走：生成器挂中文 `:error/message`（`city: 应为字符串（实为 1）`、
+    `缺少必需参数: city`、`多余参数: ev.x`），作者 schema 回落 Malli 英文原文；
+  - schema 仍在**命名空间加载期**编译（AOT 一致、调用期零编译开销），非法 schema 当场抛；
+  - **所有 `deftool` 工具（含未声明 `:args-schema` 的）都走同一条「强转 → Malli 校验」路径**，
+    错误消息统一为 `参数校验失败（N 处）` + 逐行路径；
+  - **`im.ttalk.agent.tool-args` 整体退役**（1.0 破坏性变更）：`validate` / `error-lines` /
+    `format-errors` 一并删除；外部直接调用方请迁移到 `tool/invoke` 或 1.1 的 JSON Schema 桥；
+  - 已知边界：**嵌套对象/数组内部不做深度强转**（R-4）——`{:items {:type "integer"}}` 里的
+    `"3"` 仍会被拒；`:default nil` 仍表示「可选、无默认值」；
+  - **内联工具（delegate / MCP / A2A）也校验**：外来 JSON Schema 经 `tool-schema/json-schema->malli`
+    fail-open 桥编译——认识的关键字进 Malli，`$ref` / `anyOf` / `oneOf` 等不认识的构造降级为 `:any`
+    （绝不近似猜测，不误拒合法调用），编译失败则该工具不校验、装配期不抛；
+  - 新增 `im.ttalk.agent.tool-dialect`（wire 方言层，纯函数 JSON→JSON）：`:openai-strict`
+    （`additionalProperties:false` 铺满、`required` 全量、`oneOf→anyOf`、`allOf` 合并、`$ref` unravel、
+    节点预算 100000 / 深度 100、open object 报错）与 `:gemini`（type 大写、nullable）；
+    不参与校验（I-3），provider 接线按需选用。
+
 ### 🐛 修复
 
-- **AG-UI runtime：`start-run!` / `resume-run!` 真正「立刻返回」**（观澜反馈 `feedbacks/2026-12-10-chartroom-start-run-runs-inline.md`）：
+- **AG-UI runtime：`start-run!` / `resume-run!` / `run-detached!` 真正「立刻返回」**（观澜反馈 `feedbacks/2026-12-10-chartroom-start-run-runs-inline.md`）：
   原来 `dispatch` 在调用线程上调 `chat-async`，模型 / store 的 deferred 在挂延续之前就完成时，整轮（连工具、委派等子 agent）
-  都在调用线程上跑完——HTTP 请求线程被占一整轮，调用方也拿不到句柄去 stop。现在发起丢到虚拟线程上（装配与 `:run/started` 仍在锁内）。
+  都在调用线程上跑完——HTTP 请求线程被占一整轮，调用方也拿不到句柄去 stop。现在三条入口的发起都丢到虚拟线程上
+  （`start-run!` / `resume-run!` 的装配与 `:run/started` 仍在锁内；`run-detached!` 仍先在调用线程发 `:run/started`）。
 
 ## [0.10.0] - 2026-12-09（MCP 服务端推送与 clj-agent-server-core）
 
@@ -356,7 +384,8 @@ provider/运行时/AG-UI 三面能力齐涨），各模块同步 `0.4.<git-count
 
 - `agui` `runtime_test/stop-semantics-test` 曾间歇失败一次（`stop!` 返回 false），压测约 45 次未复现：
   加诊断（闸门状态 / 实际等待、时间线、run 状态、事件序列随断言打印），并改为放行测试自己持有的闸门，
-  不再回读全局 atom（原写法会 NPE 吞掉诊断）。只改测试。见 `tasks/G-09.md`。
+  不再回读全局 atom（原写法会 NPE 吞掉诊断）。后续诊断确认根因是闸门兜底超时在聚合跑 / CI 卡顿时
+  抢在 stop 前放行；现在超时彻底退出时序，不再把测试稳定性押在阈值上。只改测试。见 `tasks/G-09.md`。
 
 ### ⚠️ 缺省行为变化
 

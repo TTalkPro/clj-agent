@@ -379,6 +379,21 @@
     (streaming/request-cancel! (:cancel-token r))
     true))
 
+(defn- launch-off-caller!
+  "把 `dispatch` 丢到虚拟线程上发起——离开调用线程（观澜 2026-12-10 反馈
+   chartroom-start-run-runs-inline）。
+
+   模型的 deferred 在 thenApply 挂上之前就完成了（桩、本地小模型、恰好很快的端点）⇒
+   CompletableFuture 会在挂延续的那根线程上当场续 ⇒ 整轮（连工具、连等子 agent）都
+   在调用线程上跑完。`start-run!` 的 HTTP 请求线程、`run-detached!` 的 /suggest 请求
+   线程都被占满一整轮。
+
+   ⚠ 不经 `async/vthread`：判据要把 `async/vthread` 换成「当场跑完」来把竞态钉成
+   必然，这里若也走它就一起被换掉了。`bound-fn*` 带上调用方的动态绑定，同
+   `async/vthread` 的默认行为。"
+  [dispatch]
+  (Thread/startVirtualThread ^Runnable (bound-fn* dispatch)))
+
 (defn- start-or-supersede!
   "并发策略（§4.4）。`:supersede` 要**先放锁再等**旧 run 收尾——收尾本身要拿同
    一把锁（`finish-run!`），握着等必死锁。"
@@ -411,17 +426,8 @@
                        [:wait (:done r)])))]
         (case (first step)
           ;; **装配在锁内，发起在锁外**——见 `launch!` 的注释。
-          ;; ⭐ 发起还要**离开调用线程**（观澜 2026-12-10 反馈 chartroom-start-run-runs-inline）：
-          ;;    模型的 deferred 在 thenApply 挂上之前就完成了（桩、本地小模型、恰好很快的端点）⇒
-          ;;    CompletableFuture 在挂延续的那根线程上当场续 ⇒ 整轮（连工具、连等子 agent）都在
-          ;;    调用线程上跑完，`start-run!` 要等这一轮结束才返回 —— 与「立刻返回」的约定不符，
-          ;;    HTTP 层的请求线程被占满一整轮，调用方也拿不到句柄去 stop。
-          ;;    ⇒ dispatch 丢到虚拟线程上发起；`:run/started` 已在锁内发出，返回值里的 `:since`
-          ;;    照旧补齐订阅前的那一段。dispatch 自己把同步抛出的也收进 finish-run!，⛔ 不会丢。
-          ;;    直接起虚拟线程（bound-fn* 带上调用方的动态绑定，同 `async/vthread`），⛔ 不经 `async/vthread`：
-          ;;    判据要把 `async/vthread` 换成「当场跑完」来把竞态钉成必然，这里若也走它就一起被换掉了。
           :launch   (let [{:keys [dispatch result]} (second step)]
-                       (Thread/startVirtualThread ^Runnable (bound-fn* dispatch))
+                       (launch-off-caller! dispatch)
                        result)
           :busy     {:status :busy :run-id (second step)}
           :awaiting (let [{:keys [run-id reason pending-tool]} (second step)]
@@ -514,13 +520,17 @@
                     ;; `ack-tool`，不走前端工具那条路），故 frontend-names 为 nil
                     (event/finish! em t (with-stop-reason (terminal-payload t result throwable nil) t em)))
                   (.complete done (or result {})))]
-    (event/emit! em :run/started {:kind :suggest :input {:message message}})
-    (try
-      (-> (agent/chat-async a message (merge opts {:on-token (emit/token-fn em)
-                                                  :cancel-token token}))
-          (flt/fmap   (fn [result] (finish! result nil) result))
-          (flt/fcatch (fn [t] (finish! nil t) nil)))
-      (catch Throwable t (finish! nil t)))
+    (let [dispatch (fn []
+                     (try
+                       (-> (agent/chat-async a message (merge opts {:on-token (emit/token-fn em)
+                                                                   :cancel-token token}))
+                           (flt/fmap   (fn [result] (finish! result nil) result))
+                           (flt/fcatch (fn [t] (finish! nil t) nil)))
+                       (catch Throwable t (finish! nil t))))]
+      ;; `:run/started` 照旧在调用线程上发出，只有发起离开调用线程——与 `start-run!`
+      ;; 同一条约定：模型 deferred 已当场完成时，整轮也不能占回调用线程。
+      (event/emit! em :run/started {:kind :suggest :input {:message message}})
+      (launch-off-caller! dispatch))
     done))
 
 (defn awaiting

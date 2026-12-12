@@ -449,6 +449,13 @@ SimpleAgent 配置 `:on-pause` 即启用 pause/resume：遇到标记为 `:sensit
 
 ;; 支持的参数类型: :string :int :float :boolean :array :object
 
+;; 可选 :args-schema（Malli）：函数体执行前先校验参数，不合法直接把
+;; 「哪一处、期望什么、实为什么」回给模型，函数体不会被调用。
+;; 与参数声明是 AND；校验的是补上 :default 之后的参数；严格模式（"3" 不当整数）。
+{:args-schema [:map
+               [:city [:and :string [:re #"^[A-Za-z]+$"]]]
+               [:days [:and :int [:> 0] [:<= 30]]]]}
+
 ;; 写共享状态：任意工具返回 {:result r :writes {k v}} 声明写意图（ctx 本身只读）；
 ;; 同一轮的多个 tool-call 并行执行，屏障处按原始序经 :state-slots 的 reducer 折叠：
 (chat-client/build-chat-client {:tools [...] :state-slots {:notes {:init [] :reduce conj}}})
@@ -959,7 +966,7 @@ bb jar           # 打包五个模块；bb jar core 只打一个
 bb install       # 装到本地 ~/.m2
 bb release       # 逐模块 clean → jar → install（发布前完整流程）
 bb deploy        # 推 Clojars（需 CLOJARS_USERNAME / CLOJARS_PASSWORD）
-bb version       # 当前版本号（0.10.<git-count-revs>）
+bb version       # 当前版本号（1.0.<git-count-revs>）
 bb jlink-check   # 按 scripts/jlink-modules.txt 造 jlink 运行时，在里面起 MCP 端点 + Jetty 冒烟
 
 bb repl                       # 带全部模块源码的 REPL
@@ -968,7 +975,7 @@ bb repl simpleagent_examples  # 先加载某个 example 再进 REPL
 
 构建/发布本体在根 `build.clj`（tools.build），`bb` 只是入口——也可以直接
 `clojure -T:build jar :module core`。五个模块共用一份构建代码：同一套 pom-data、
-同一个 `0.10.<git-count>` 版本方案，靠 `b/set-project-root!` 切模块目录。
+同一个 `1.0.<git-count>` 版本方案，靠 `b/set-project-root!` 切模块目录。
 
 > **为什么 client/provider 打包前要先 install core**：它俩的 `deps.edn` 里 core 是
 > `{:local/root ".."}`，而 `write-pom` 写不出本地路径的合法 Maven 坐标——不处理的话

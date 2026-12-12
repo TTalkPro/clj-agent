@@ -22,6 +22,9 @@
         ;; JSON
         cheshire/cheshire {:mvn/version "5.12.0"}
 
+        ;; deftool 的 Malli args-schema 校验（core 的 tool.clj 会 require）
+        metosin/malli {:mvn/version "0.18.0"}
+
         ;; 日志
         com.taoensso/timbre {:mvn/version "6.3.0"}
 

@@ -192,3 +192,60 @@
       (is (= (registry/tool-schemas cc) (registry/tool-schemas reg)))
       (is (identical? reg (registry/registry-of reg)) "registry-of 幂等"))))
 
+
+;;; ============================================================
+;;; TS-04：内联 / MCP 工具调用前校验（fail-open 桥）
+;;; ============================================================
+
+(deftest inline-tool-args-validated
+  (let [calls (atom 0)
+        tool {:name "echo" :description "echo"
+              :input_schema {:type "object"
+                             :properties {:n {:type "integer" :minimum 1}}
+                             :required ["n"]}
+              :handler (fn [args _] (swap! calls inc) (str "got " (:n args)))}
+        k (k-with tool)]
+    (testing "非法参数 → handler 不执行，错误回给模型"
+      (let [{:keys [value error]} (chat-client/invoke-tool k :echo {:n 0} {})]
+        (is (re-find #"参数校验失败" value))
+        (is (re-find #"n: 应 ≥ 1（实为 0）" value))
+        (is (zero? @calls))
+        (is (= :semantic (:class error)))))
+    (testing "缺参"
+      (is (re-find #"缺少必需参数: n"
+                   (:value (chat-client/invoke-tool k :echo {} {})))))
+    (testing "合法参数 → 执行"
+      (is (= "got 3" (:value (chat-client/invoke-tool k :echo {:n 3} {}))))
+      (is (= 1 @calls))))
+
+  (testing "MCP 形状（字符串键）：校验通过，handler 仍收原始 args（校验只读不改写）"
+    (let [got (atom nil)
+          m {:name "mcpish" :description "m"
+             :parameters {"type" "object"
+                          "properties" {"a" {"type" "integer" "minimum" 1}}
+                          "required" ["a"]}
+             :handler (fn [args _] (reset! got args) "ok")}
+          k (k-with m)]
+      (is (re-find #"a: 应 ≥ 1（实为 0）"
+                   (:value (chat-client/invoke-tool k :mcpish {"a" 0} {}))))
+      (is (= "ok" (:value (chat-client/invoke-tool k :mcpish {"a" 1} {}))))
+      (is (= {"a" 1} @got))))
+
+  (testing "编译不了的 schema（坏正则）→ 不校验、不炸装配"
+    (let [bad {:name "bad" :description "b"
+               :input_schema {:type "object"
+                              :properties {:x {:type "string" :pattern "("}}}
+               :handler (fn [_ _] "ran")}
+          k (k-with bad)]
+      (is (= "ran" (:value (chat-client/invoke-tool k :bad {:x "anything"} {}))))))
+
+  (testing "$ref 降级为 :any：不误拒，required 仍生效"
+    (let [refy {:name "refy" :description "r"
+                :parameters {"type" "object"
+                             "properties" {"a" {"$ref" "#/$defs/x"}}
+                             "required" ["a"]}
+                :handler (fn [_ _] "ran")}
+          k (k-with refy)]
+      (is (= "ran" (:value (chat-client/invoke-tool k :refy {"a" "whatever"} {}))))
+      (is (re-find #"缺少必需参数: a"
+                   (:value (chat-client/invoke-tool k :refy {} {})))))))

@@ -56,3 +56,11 @@
 - 观澜那边的 `chartroom.agent.run.agent/off-caller-filter` 在升级到含此修复的版本后可以删。
 - 同类：`run-detached!` 也是在调用线程上调 `chat-async`（返回值本来就是 future，没占槽位 / 锁），这次没动。
 
+## 处理（2026-12-12，只编码未提交）
+
+- 同类账销掉：`run-detached!` 的发起也抽到 `launch-off-caller!`，直接起虚拟线程、带上调用方绑定，⛔ 不经 `async/vthread`。
+  `:run/started` 仍在调用线程上发完再发起，避免后续模型事件抢在它前面；跑完后返回的 future 才会完成。
+- 判据 `im.ttalk.agent.agui.runtime-test/run-detached-returns-off-caller-thread-test`：竞态钉法与 `start-run!` 相同
+  （模型异步入口当场完成、第一轮工具卡闸门）⇒ `run-detached!` 须 3 s 内返回，future 仍未完成；放行后 `:run/finished`。
+- 观澜已升 **0.10.471**，自家 `off-caller-filter` 已删；`subagent_test` 同一 JVM 300 遍 0 卡。
+

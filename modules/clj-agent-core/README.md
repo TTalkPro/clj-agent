@@ -13,7 +13,7 @@
 - **ChatModel**：一次 LLM 调用的抽象（`IChatModel` 协议）——选项合并、**重试**、响应归一化都在这层
 - **ChatClient**：filter 洋葱链 + 工具装配，提供 `invoke-chat` / `invoke-tool` 两个原语
 - **ToolRegistry**：工具声明表——装配期建表、运行期一次查表答完
-- **deftool**：宏，同时定义函数和生成 LLM tool schema
+- **deftool**：宏，同时定义函数和生成 LLM tool schema；可选 `:args-schema` 在调用前做 Malli 校验
 - **Filter**：洋葱式 around 中间件执行器（对标 Spring AI 2.0 Advisor），五钩子
   `:chat` / `:tool` / `:iteration` / `:turn` / `:token-xform`；内含 ToolSearch、结构化输出判据、
   RAG 注入等对齐实现——**检索/向量库一律经协议注入，本模块外部依赖仍为零**
@@ -66,7 +66,8 @@ core 对记忆与循环零感知。
 | `im.ttalk.agent.context` | Context 状态管理 |
 | `im.ttalk.agent.streaming` | 流式取消令牌 |
 | `im.ttalk.agent.tokens` | token 粗估（压缩 / 截断 / 审阅证据预算共用口径，零依赖） |
-| `im.ttalk.agent.tool-args` | 按 JSON Schema 完整校验工具参数（一次报全、带路径；`deftool` 调用前自动执行） |
+| `im.ttalk.agent.tool-schema` | 参数声明的运行时投影：params→Malli schema 生成器 + 边界强转（`"3"`→`3`）+ explain→人话 formatter + 外来 JSON Schema 的 fail-open 编译桥（MCP/内联工具，见 `docs/tool-schema-design.md` §3 §5） |
+| `im.ttalk.agent.tool-dialect` | wire 方言层（纯函数 JSON→JSON）：`:default` / `:openai-strict`（`additionalProperties:false` 铺满、`required` 全量、`oneOf→anyOf`、`allOf` 合并、`$ref` unravel + 节点/深度加固）/ `:gemini`（type 大写、nullable）；不参与校验（见 `docs/tool-schema-design.md` §4） |
 
 **对齐 Spring AI 2.0 Advisor 的内置 filter（各自独立命名空间）**
 
@@ -209,14 +210,47 @@ chat-client 只提供两个原语（均经 filter 洋葱链）；**工具调用�
 ;; 可选项: :sensitive :context :tags :category :serial :retry :return-direct
 ;;         :timeout（毫秒；**开箱即生效**，无需挂 filter。缺省不超时；
 ;;                   优先级：工具声明 > 引擎 {:timeout ms} > 不超时）
+;;         :args-schema（Malli schema；函数体执行前校验参数，见下）
 ;; 生成的 metadata: :tool/schema :tool/params :tool/sensitive :tool/context
 ;;                  :tool/tags :tool/category :tool/serial :tool/retry
 ;;                  :tool/return-direct :tool/function
+;;                  :tool/args-schema :tool/args-validator :tool/args-explainer（声明时）
 ;;
 ;; schema 在**命名空间加载期**构造（不是常量）：AOT 编译会把常量 map 重建
 ;; （>8 键即 PersistentHashMap），参数声明顺序会丢；加载期构造则 eval 与
 ;; AOT（tools.build 的 compile-clj）完全一致。
 ```
+
+#### `:args-schema`：Malli 参数校验（可选）
+
+参数声明生成的 JSON Schema 只能表达类型 / 枚举 / 数值区间这类约束。声明 `:args-schema`
+后，工具在**函数体执行之前**先按 Malli schema 校验（经 `tool/invoke`，即 chat-client 的
+调用路径）；不合法就直接把「哪一处、期望什么、实为什么」回给模型，函数体根本不会被调用：
+
+```clojure
+(deftool book-flight
+  "订机票"
+  [[city :string "城市"]
+   [days :int "提前天数" :default 1]]
+  {:args-schema [:map
+                 [:city [:and :string [:re #"^[A-Za-z]+$"]]]
+                 [:days [:and :int [:> 0] [:<= 30]]]]}
+  (str city " " days))
+
+(tool/invoke #'book-flight {:city "123" :days "3"})
+;; => {:success false
+;;     :error "参数校验失败（2 处）：\n- city: should match regex（实为 \"123\"）\n- days: should be an integer（实为 \"3\"）\n请按工具的 args-schema 修正后重试。"}
+```
+
+- **加载期编译**：schema 在命名空间加载时编译成 validator / explainer（AOT 一致，调用期零开销）；
+  非法 schema 当场抛。
+- **与参数声明是 AND**：Malli 通过后仍跑参数声明里的 `:enum` / `:minimum` / 嵌套 `:properties`
+  约束；Malli 失败则只报 Malli 的错（带值、更精确）。
+- **校验的是补上 `:default` 之后的参数**：带默认值的参数在 schema 里照常写必填即可。
+  只校验、不改写——工具体收到的仍是模型给的原始 args。
+- **严格模式**：Malli 不做 JSON 宽容转换（`"3"` 就是字符串）。JSON 的整数是 Long、小数是
+  Double，浮点参数请写 `:number`（或 `[:or :int :double]`），不要写 `:double`。
+- 只对 var 工具生效；内联工具（`delegate-tool` 等 map 形式）暂不校验。
 
 ### Filter API（洋葱式 around，对标 Spring AI 2.0 Advisor）
 
@@ -449,11 +483,13 @@ keyword 与字符串键都认；只报第一个问题（一次给模型一个明
 
 - **Protocol / contract**: `ILLMProvider`, neutral messages, unified response, generic ChatModel — any jar implementing the protocol can be injected as a provider
 - **ChatClient**: Central orchestrator exposing `invoke-chat` / `invoke-tool` primitives (through the filter onion chain)
-- **deftool**: Macro that defines a function and generates its LLM tool schema
+- **deftool**: Macro that defines a function and generates its LLM tool schema;
+  optional `:args-schema` adds a Malli validation step before the tool body runs
 - **Advisor**: Onion-style around middleware executor (mirrors Spring AI 2.0 Advisor),
   five hooks — `:chat` / `:tool` / `:iteration` / `:turn` / `:token-xform` — plus the aligned filters
   (ToolSearch, structured-output validation, RAG injection). **Retrieval and vector
-  stores are injected through protocols, so this module still has zero external deps.**
+  stores are injected through protocols; the only external dep is Malli, used by
+  deftool's optional `:args-schema`.**
 - **Context**: Per-request shared state
 
 The Agent runtime (client / ReAct loop / ChatMemory / memory filter / callbacks /
@@ -473,7 +509,7 @@ subagent) moved to [`clj-agent-client`](../clj-agent-client/README.md) in 2026-0
   one `tool-meta` table (vars and inline tools share it)
 - `chat-client/filter-hooks` / `chat-client/with-filters` - The pre-compiled chains, and the
   supported way to swap a chat-client's `:filters`
-- `deftool` - Define tool with auto-generated schema (`:sensitive` / `:serial` / `:retry` / `:return-direct` / `:timeout`)
+- `deftool` - Define tool with auto-generated schema (`:sensitive` / `:serial` / `:retry` / `:return-direct` / `:timeout` / `:args-schema`)
 - `chat-model/create-chat-model` - Wrap any `ILLMProvider` into a chat-client chat-model (protocol-only)
 - `ctx/create`, `ctx/get-var`, `ctx/set-var`, `ctx/set-vars`, `ctx/with-conversation-id` - Context
 - `filter.tool-search/with-tool-search` - Progressive tool disclosure; bring your own

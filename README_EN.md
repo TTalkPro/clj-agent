@@ -611,7 +611,7 @@ bb jar           # jar all five modules; `bb jar core` for just one
 bb install       # install into the local ~/.m2
 bb release       # per module: clean → jar → install (full pre-release flow)
 bb deploy        # push to Clojars (needs CLOJARS_USERNAME / CLOJARS_PASSWORD)
-bb version       # current version (0.10.<git-count-revs>)
+bb version       # current version (1.0.<git-count-revs>)
 bb jlink-check   # build a jlink runtime from scripts/jlink-modules.txt and smoke-test the MCP endpoint on Jetty in it
 
 bb repl                       # REPL with all module sources on the classpath
@@ -620,7 +620,7 @@ bb repl simpleagent_examples  # load an example first, then drop into the REPL
 
 The build itself lives in the root `build.clj` (tools.build) — `bb` is just the entry
 point, `clojure -T:build jar :module core` works too. All five modules share one build:
-same pom-data, same `0.10.<git-count>` version scheme, switched per module via
+same pom-data, same `1.0.<git-count>` version scheme, switched per module via
 `b/set-project-root!`.
 
 > **Why core must be installed before client/provider are jarred**: their `deps.edn`

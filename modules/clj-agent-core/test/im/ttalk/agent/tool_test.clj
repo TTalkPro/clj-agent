@@ -5,7 +5,7 @@
             [clojure.java.shell :as shell]
             [clojure.string :as str]
             [clojure.test :refer [deftest testing is]]
-            [im.ttalk.agent.tool-args :as ta]
+            [malli.core :as m]
             [im.ttalk.agent.tool :as tool :refer [deftool]]))
 
 (deftool round-num
@@ -60,10 +60,9 @@
               :additionalProperties false}
              (get-in schema [:input_schema :properties :event])))
       (testing "嵌套 required 也参与调用前校验"
-        (is (= #{"event.chapter" "event.title"}
-               (set (map :path (ta/validate
-                                (:input_schema schema)
-                                {:event {} :lands ["a"]})))))))))
+        (let [err (:error (tool/invoke #'record-codex-event {:event {} :lands ["a"]}))]
+          (is (re-find #"缺少必需参数: event\.chapter" err))
+          (is (re-find #"缺少必需参数: event\.title" err)))))))
 
 (deftool wide-tool
   "十个参数的声明顺序必须保留"
@@ -96,10 +95,8 @@
       (is (= [:chapter :title :lands] (keys properties)))
       (is (= "integer" (get-in properties [:chapter :type])))))
   (testing "键值对 vector 形式照样参与嵌套必填校验"
-    (is (= #{"payload.chapter"}
-           (set (map :path (ta/validate
-                            (:input_schema (tool/get-schema #'nested-object))
-                            {:payload {} :note "n"})))))))
+    (is (re-find #"缺少必需参数: payload\.chapter"
+                 (:error (tool/invoke #'nested-object {:payload {} :note "n"}))))))
 
 (deftool array-item-objects
   "数组条目里的对象属性表（键值对 vector 要递归到 :items 里）"
@@ -128,9 +125,9 @@
                (keys (get-in items [:properties :patch :properties]))))
         (is (= "integer" (get-in items [:properties :patch :properties :start :type]))))))
   (testing ":items 里的嵌套必填照样参与校验"
-    (let [errors (ta/validate (:input_schema (tool/get-schema #'array-item-objects))
-                              {:ops [{:patch {}}] :why "w"})]
-      (is (contains? (set (map :path errors)) "ops[0].action")))))
+    (let [err (:error (tool/invoke #'array-item-objects {:ops [{:patch {}}] :why "w"}))]
+      (is (re-find #"缺少必需参数: ops\[0\]\.action" err))
+      (is (re-find #"缺少必需参数: ops\[0\]\.patch\.start" err)))))
 
 ;;; ============================================================
 ;;; AOT 判据：参数声明顺序在**编译后**仍须一致
@@ -150,6 +147,14 @@
        "   ]\n"
        "  p0)\n"))
 
+(def ^:private aot-malli-probe-src
+  "AOT 探针（Malli）：声明 :args-schema 的工具，编译后 validator 必须仍可调用。"
+  (str "(ns aotprobe2.probe (:require [im.ttalk.agent.tool :refer [deftool]]))\n"
+       "(deftool guarded \"g\"\n"
+       "  [[n :int \"n\"]]\n"
+       "  {:args-schema [:map [:n [:and :int [:> 0]]]]}\n"
+       "  n)\n"))
+
 (defn- delete-tree!
   [dir]
   (try
@@ -158,7 +163,8 @@
     (catch Exception _ nil)))
 
 (defn- run-aot-probe
-  "把探针**编译成 class** 再加载，返回 {:top-keys […] :nested-keys […] :item-keys […]}。
+  "把探针**编译成 class** 再加载，返回 {:top-keys […] :nested-keys […] :item-keys […]
+   :malli [validator-fn? 非法参数被拒? 合法参数通过?]}。
 
    走子进程：编译产物必须与源码分开加载（同一 JVM 里 require 会直接吃源码），
    才能复现 AOT 下「常量 map 被重建」的路径。"
@@ -166,20 +172,30 @@
   (let [dir (.toFile (java.nio.file.Files/createTempDirectory
                        "clj-agent-aot"
                        (make-array java.nio.file.attribute.FileAttribute 0)))
-        src-dir (io/file dir "aotprobe1")]
+        src-dir (io/file dir "aotprobe1")
+        src-dir2 (io/file dir "aotprobe2")]
     (.mkdirs src-dir)
+    (.mkdirs src-dir2)
     (spit (io/file src-dir "probe.clj") aot-probe-src)
+    (spit (io/file src-dir2 "probe.clj") aot-malli-probe-src)
     (try
       (let [script (str "(require '[im.ttalk.agent.tool :as tool])\n"
                          "(binding [*compile-path* \"" dir "\"] (compile 'aotprobe1.probe))\n"
+                         "(binding [*compile-path* \"" dir "\"] (compile 'aotprobe2.probe))\n"
                          "(require 'aotprobe1.probe)\n"
+                         "(require 'aotprobe2.probe)\n"
                          "(let [v (ns-resolve (find-ns 'aotprobe1.probe) 'wide)\n"
                          "      props (get-in (:tool/schema (meta v)) [:input_schema :properties])\n"
                          "      nested (get-in props [:payload :properties])\n"
                          "      item-props (get-in props [:ops :items :properties])]\n"
                          "  (println \"PROBE_TOP\" (pr-str (keys props)))\n"
                          "  (println \"PROBE_NESTED\" (pr-str (keys nested)))\n"
-                         "  (println \"PROBE_ITEM\" (pr-str (keys item-props))))\n")
+                         "  (println \"PROBE_ITEM\" (pr-str (keys item-props))))\n"
+                         "(let [v (ns-resolve (find-ns 'aotprobe2.probe) 'guarded)]\n"
+                         "  (println \"PROBE_MALLI\" (pr-str\n"
+                         "    [(fn? (:tool/args-validator (meta v)))\n"
+                         "     (:success (tool/invoke v {:n 0}))\n"
+                         "     (:success (tool/invoke v {:n 1}))])))\n")
             java-bin (str (System/getProperty "java.home") java.io.File/separator "bin"
                           java.io.File/separator "java")
             cp (str dir java.io.File/pathSeparator (System/getProperty "java.class.path"))
@@ -193,17 +209,20 @@
           (throw (ex-info (str "AOT 探针子进程退出码 " exit "\n" err) {:exit exit :err err})))
         {:top-keys    (vec (pick "PROBE_TOP"))
          :nested-keys (vec (pick "PROBE_NESTED"))
-         :item-keys   (vec (pick "PROBE_ITEM"))})
+         :item-keys   (vec (pick "PROBE_ITEM"))
+         :malli       (vec (pick "PROBE_MALLI"))})
       (finally
         (delete-tree! dir)))))
 
 (deftest schema-order-survives-aot
   (testing "AOT 编译后参数声明顺序仍与源码一致（回归：schema 曾是常量，>8 键即 hash map）"
-    (let [{:keys [top-keys nested-keys item-keys]} (run-aot-probe)]
+    (let [{:keys [top-keys nested-keys item-keys malli]} (run-aot-probe)]
       (is (= [:p0 :p1 :p2 :p3 :p4 :p5 :p6 :p7 :p8 :p9 :payload :ops] top-keys))
       (is (= [:chapter :title] nested-keys))
       (testing ":items 里数组条目的属性表在 AOT 下也保序"
-        (is (= [:action :target] item-keys))))))
+        (is (= [:action :target] item-keys)))
+      (testing "Malli validator 在加载期编译，AOT 后仍可用且照常拦下非法参数"
+        (is (= [true false true] malli))))))
 
 (deftool needs-city
   "查天气（city 必填）"
@@ -240,3 +259,177 @@
     (let [r (tool/invoke #'declares-timeout {:x "ok"})]
       (is (:success r))
       (is (= "ok" (:result r))))))
+
+;;; ============================================================
+;;; :args-schema（Malli）：函数体执行前校验，非法直接回给模型
+;;; ============================================================
+
+(def ^:private guarded-calls (atom 0))
+
+(deftool guarded-book
+  "订机票"
+  [[city :string "城市"]
+   [days :int "天数" :default 1]]
+  {:args-schema [:map
+                 [:city [:and :string [:re #"^[A-Za-z]+$"]]]
+                 [:days [:and :int [:> 0] [:<= 30]]]]}
+  (swap! guarded-calls inc)
+  {:city city :days days})
+
+(deftool guarded-deploy
+  "部署"
+  [[opts :object "选项"]]
+  {:args-schema [:map
+                 [:opts [:map
+                         [:tags [:vector :string]]
+                         [:replicas :int]]]]}
+  opts)
+
+(deftool guarded-page
+  "翻页"
+  [[page :int "页码" :minimum 1]]
+  {:args-schema [:map [:page :int]]}
+  (str page))
+
+(deftest args-schema-compiles-metadata
+  (let [md (meta #'guarded-book)]
+    (testing "加载期编译出 validator / explainer，并保留原始 schema"
+      (is (fn? (:tool/args-validator md)))
+      (is (fn? (:tool/args-explainer md)))
+      (is (m/validate (:tool/args-schema md) {:city "pek" :days 2})))
+    (testing "带 :default 的参数以 keyword 形式记下（校验前补进去）"
+      (is (= {:days 1} (:tool/defaults md))))
+    (testing "未声明 :args-schema 的工具同样有运行时 schema（TS-02 单引擎），但不留作者 schema"
+      (is (fn? (:tool/args-validator (meta #'needs-city))))
+      (is (nil? (:tool/args-schema (meta #'needs-city)))))))
+
+(deftest args-schema-rejects-before-body
+  (testing "Malli 不通过 → 函数体不执行，错误带路径、期望与实际值"
+    (reset! guarded-calls 0)
+    (let [r (tool/invoke #'guarded-book {:city "123" :days 5})]
+      (is (false? (:success r)))
+      (is (zero? @guarded-calls))
+      (is (re-find #"city: should match regex（实为 \"123\"）" (:error r)))
+      (is (re-find #"参数校验失败（1 处）" (:error r)))
+      (is (re-find #"args-schema" (:error r)))))
+  (testing "模型给了数字字符串 → 边界强转成整数后通过，函数体拿到 3（1.0 契约）"
+    (reset! guarded-calls 0)
+      (let [r (tool/invoke #'guarded-book {:city "pek" :days "3"})]
+        (is (:success r))
+        (is (= 1 @guarded-calls))
+        (is (= {:city "pek" :days 3} (read-string (:result r))))))
+  (testing "强转不了的值 → 校验前即拒，报声明类型与实值"
+    (reset! guarded-calls 0)
+    (let [r (tool/invoke #'guarded-book {:city "pek" :days "3.5"})]
+      (is (false? (:success r)))
+      (is (zero? @guarded-calls))
+      (is (re-find #"days: 应为整数（实为 \"3.5\"）" (:error r)))))
+  (testing "缺必填参数"
+    (is (re-find #"缺少必需参数: city"
+                 (:error (tool/invoke #'guarded-book {:days 2})))))
+  (testing "嵌套路径：`opts.tags[1]` 这种模型看得懂的写法"
+    (let [r (tool/invoke #'guarded-deploy {:opts {:tags ["a" 1]
+                                                  :replicas "2"}})]
+      (is (false? (:success r)))
+      (is (re-find #"opts\.tags\[1\]: should be a string（实为 1）" (:error r)))
+      (is (re-find #"opts\.replicas: should be an integer（实为 \"2\"）" (:error r))))))
+
+(deftest args-schema-passes-through-to-body
+  (testing "合法参数正常执行"
+    (reset! guarded-calls 0)
+    (let [r (tool/invoke #'guarded-book {:city "pek" :days 7})]
+      (is (:success r))
+      (is (= 1 @guarded-calls))
+      (is (= {:city "pek" :days 7} (read-string (:result r))))))
+  (testing "带 :default 的参数省略时先补默认值再校验 → schema 里照常写必填即可"
+    (let [r (tool/invoke #'guarded-book {:city "pek"})]
+      (is (:success r))
+      (is (= {:city "pek" :days 1} (read-string (:result r))))))
+  (testing "显式 null 视同没给（取默认值）"
+    (is (:success (tool/invoke #'guarded-book {:city "pek" :days nil})))))
+
+(deftool guarded-ctx
+  "带 context 的受校验工具"
+  [[k :string "键"]]
+  {:context true
+   :args-schema [:map [:k [:re #"^ok"]]]}
+  (str k "@" (:user-id ctx)))
+
+(deftest args-schema-with-context-tool
+  (testing ":context 工具同样先校验再进函数体"
+    (is (false? (:success (tool/invoke #'guarded-ctx {:k "bad"} {:user-id "u"}))))
+    (is (= "ok@u" (:result (tool/invoke #'guarded-ctx {:k "ok"} {:user-id "u"}))))))
+
+(deftest args-schema-and-param-declarations-both-apply
+  (testing "Malli 通过后仍跑参数声明里的 JSON Schema 约束（AND，不因加了 args-schema 而失效）"
+    (let [r (tool/invoke #'guarded-page {:page 0})]
+      (is (false? (:success r)))
+      (is (re-find #"应 ≥ 1" (:error r)))
+      (is (re-find #"参数 schema" (:error r)))))
+  (testing "两套都通过才执行"
+    (is (:success (tool/invoke #'guarded-page {:page 1})))))
+
+;;; ============================================================
+;;; TS-02 差分矩阵：旧 tool-args 判定 → Malli 单引擎判定
+;;; ============================================================
+
+(deftool matrix-tool
+  "差分矩阵：覆盖 enum / 数值边界 / pattern / 长度 / 元素数 / 嵌套必填"
+  [[mode :string "模式" :enum ["fast" "slow"]]
+   [count :int "数量" :minimum 1 :maximum 10]
+   [ratio :number "比率" :exclusive-minimum 0]
+   [code :string "代码" :pattern "^[A-Z]{3}$" :min-length 3 :max-length 3]
+   [labels :array "标签" :min-items 1 :max-items 3 :items {:type "string" :minLength 2}]
+   [opts :object "选项" :properties {:depth {:type "integer"}} :required ["depth"]]
+   [flag :boolean "开关" :default false]]
+  {:mode mode :count count :ratio ratio :code code :labels labels :opts opts :flag flag})
+
+(deftest single-engine-verdict-matrix
+  (testing "全部合法 → 执行"
+    (is (:success (tool/invoke #'matrix-tool
+                               {:mode "fast" :count 3 :ratio 0.5 :code "ABC"
+                                :labels ["ab"] :opts {:depth 1} :flag true}))))
+  (testing "一次报全，带路径（与旧 tool-args 判定一致）"
+    (let [err (:error (tool/invoke #'matrix-tool
+                                   {:mode "medium" :count 11 :ratio 0 :code "abcd"
+                                    :labels ["a" "bb" "cc" "dd"] :opts {}}))]
+      (doseq [fragment ["mode: 应为枚举值之一"
+                        "count: 应 ≤ 10"
+                        "ratio: 应 > 0"
+                        "code: 长度应 ≤ 3"
+                        "labels: 元素数应 ≤ 3"
+                        "缺少必需参数: opts.depth"]]
+        (is (clojure.string/includes? err fragment) fragment))))
+  (testing "缺必需参数"
+    (let [err (:error (tool/invoke #'matrix-tool {}))]
+      (is (re-find #"缺少必需参数: mode" err))
+      (is (re-find #"缺少必需参数: count" err))))
+  (testing "类型不符 → 报声明类型与实值"
+    (let [{:keys [error]} (tool/invoke #'matrix-tool {:mode "fast" :count {:x 1}})]
+      (is (re-find #"count: 应为整数（实为 \{\:x 1\}）" error))))
+  (testing "强转失败只报边界错误（更精确），不与其它错误混报"
+    (let [{:keys [error]} (tool/invoke #'matrix-tool {:mode "medium" :count "abc"})]
+      (is (re-find #"count: 应为整数（实为 \"abc\"）" error))
+      (is (not (re-find #"mode" error)))))
+  (testing "强转后 body 拿干净值：数字字符串 / \"true\" / null 取默认 / 未知键保留"
+    (let [{:keys [success result]} (tool/invoke
+                                     #'matrix-tool
+                                     {:mode "fast" :count "3" :flag "true" :ratio "0.5"
+                                      :code "ABC" :labels ["ab"] :opts {:depth 1} :extra 1})]
+      (is success)
+      (is (= {:mode "fast" :count 3 :ratio 0.5 :code "ABC" :labels ["ab"]
+              :opts {:depth 1} :flag true}
+             (read-string result))))
+    (let [{:keys [success result]} (tool/invoke
+                                     #'matrix-tool
+                                     {:mode "fast" :count 3 :ratio 0.5 :code "ABC"
+                                      :labels ["ab"] :opts {:depth 1} :flag nil})]
+      (is success)
+      (is (false? (:flag (read-string result))))))
+  (testing "已知差异（R-4）：嵌套不深转——数组里的数字字符串仍按声明类型拒"
+    (let [{:keys [success error]} (tool/invoke
+                                    #'matrix-tool
+                                    {:mode "fast" :count 3 :code "ABC"
+                                     :labels ["ab"] :opts {:depth "1"} :flag true})]
+      (is (false? success))
+      (is (re-find #"缺少必需参数: opts\.depth|opts\.depth: 应为整数（实为 \"1\"）" error)))))

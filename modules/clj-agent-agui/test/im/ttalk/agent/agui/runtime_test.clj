@@ -7,7 +7,8 @@
             [im.ttalk.agent.memory :as memory]
             [im.ttalk.agent.chat-model :as cm]
             [im.ttalk.agent.simple-agent :as agent]
-            [im.ttalk.agent.tool :refer [deftool]]))
+            [im.ttalk.agent.tool :refer [deftool]])
+  (:import [java.util.concurrent CompletableFuture]))
 
 (def side-effects
   "工具真的跑过没有——`stop!` 之后它仍然会跑完（JVM 上取消不是抢占）。"
@@ -18,7 +19,11 @@
   (atom nil))
 
 (def ^:private gate-timeout-ms
-  "闸门的兜底超时——**只防死锁，不参与时序**。
+  "闸门不设「业务上的」超时。`stop-semantics-test` 在 stop 前已经等到
+   `:tool/started`，随后测试自己持有闸门并一定 deliver；若给 promise 一段
+   普通的超时，聚合跑 / CI 卡顿时工具可能在 stop 前自己放行，run 正常收尾，
+   `stop!` 于是 false——G-09 那个间歇红的根因。用极大值只兜住 deref 契约，
+   不再参与任何时序。
 
    曾经是 5000ms，聚合跑（近 500 个测试同一个 JVM）时间歇性红：整套跑起来
    之后，从「run 起跑」到测试线程执行到 `stop!` 那一行，偶尔会被拖过 5 秒；
@@ -28,7 +33,7 @@
    这正是 §9.8 第 5 条那个教训换个位置又长了一次：**阈值在负载高的机器上必然
    翻车**。这里的阈值躲不掉（不设超时就是「测试挂了要等到天荒地老」），
    但可以把它放到远离真实时序的地方。"
-  60000)
+  Long/MAX_VALUE)
 
 ;; 诊断（2026-11-08）：stop-semantics-test 曾间歇性红一次（stop! 返回 false、
 ;; 终态不是 :cancelled，工具却跑完了），压测 ~45 次未复现。每次调用记下闸门当时的
@@ -214,7 +219,9 @@
         (mark! (if seen? :wait-tool-started-ok :wait-tool-started-TIMEOUT)))
       ;; 工具卡在闸门上：stop 一定落在「工具正在跑」这个窗口里
       (mark! :before-stop)
-      (let [stopped (rt/stop! r "c1")]
+      ;; stop 结果先记录；deliver 放 finally——就算未来的 stop! 实现意外抛错，
+      ;; 测试也不能吊死在这只没有超时的闸门上。
+      (let [stopped (try (rt/stop! r "c1") (finally (deliver gate true)))]
         (mark! :after-stop)
         (is (true? stopped) (str "登记成功\n诊断：" (diag t0 marks r c))))
       (is (false? (rt/stop! r "c1")) "重复 stop 是 no-op")
@@ -225,7 +232,6 @@
       (let [st (rt/run-status r "c1")]
         (is (or (:stopping? st) (= :idle (:state st)))
             "「正在停止…」或已经停稳——取消不等工具，两者都合法"))
-      (deliver gate true)
       (is (sup/wait-for #(sup/terminal-event ((:events c)))))
       (is (= :run/cancelled (:type (sup/terminal-event ((:events c)))))
           (str "诊断：" (diag t0 marks r c)))
@@ -424,4 +430,36 @@
         (is (sup/wait-for #(sup/terminal-event ((:events c)))))
         (is (= :run/finished (:type (sup/terminal-event ((:events c))))))
         (is (not= :timeout (deref started 5000 :timeout)))
+        (rt/shutdown! r)))))
+
+(deftest run-detached-returns-off-caller-thread-test
+  (testing "模型 deferred 已完成 + 第一轮工具卡住 ⇒ run-detached! 仍立刻返回（不在调用线程上跑整轮）"
+    ;; 与 start-run! 的判据同一套竞态钉法：模型 / store 的异步入口当场完成，
+    ;; 只有第一轮工具卡在闸门上 ⇒ run-detached! 若还在调用线程发起，future 那一步就吊死。
+    (with-redefs [async/vthread (fn [thunk] (async/completed (thunk)))
+                  cm/call-async* (fn [m req] (async/completed (cm/call m req)))
+                  cm/stream-call-async* (fn [m req on-token] (async/completed (cm/stream-call m req on-token)))]
+      (let [gate (promise)
+            _ (reset! inline-gate gate)
+            r (sup/runtime {:provider (sup/provider [(tool-call-response "tc1" "inline-gated" {:label "A"})
+                                                     {:text "收尾"}])
+                            :tools [#'inline-gated]})
+            c (sup/collector)
+            a ((:agent-fn r) {:conversation-id "suggest" :tools []})
+            done (future (rt/run-detached! {:agent a
+                                            :message "猜一句"
+                                            :on-event (:on-event c)}))
+            res (deref done 3000 ::timeout)]
+        (try
+          (is (not= ::timeout res) "工具还卡着，run-detached! 就该返回了")
+          (is (false? (and (instance? CompletableFuture res)
+                           (.isDone ^CompletableFuture res)))
+              "run 没跑完，返回的 future 不该先完成")
+          (is (sup/wait-for #(some #{:tool/started} ((:types c)))) "工具确实开始跑了（卡在闸门上）")
+          (finally (deliver gate true)))
+        (is (sup/wait-for #(sup/terminal-event ((:events c)))))
+        (is (= :run/finished (:type (sup/terminal-event ((:events c))))))
+        (is (= "收尾" (sup/text-of ((:events c)))))
+        (is (true? (and (instance? CompletableFuture res)
+                        (.isDone ^CompletableFuture res))))
         (rt/shutdown! r)))))

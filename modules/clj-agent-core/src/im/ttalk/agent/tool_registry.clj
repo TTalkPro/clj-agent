@@ -19,7 +19,9 @@
    `:tool-manager` 三个键，不 require chat-client，故无循环依赖）。"
   (:require [clojure.string]
             [im.ttalk.agent.tool :as tool]
-            [im.ttalk.agent.tool-calling-manager :as tcm]))
+            [im.ttalk.agent.tool-calling-manager :as tcm]
+            [im.ttalk.agent.tool-schema :as ts]
+            [malli.core :as m]))
 
 (set! *warn-on-reflection* true)
 
@@ -97,7 +99,7 @@
 ;; (查 inline-meta))`——同一段双分支手抄四遍。`:timeout` 就是在这种重复里漏掉
 ;; inline 分支、对内联工具静默失效的（见 build-func-def docstring）。现在两个
 ;; 来源在**装配期**汇成一张表，运行期只有一条路径。
-(defrecord ToolMeta [func-def serial retry timeout return-direct])
+(defrecord ToolMeta [func-def serial retry timeout return-direct args-explainer])
 
 (def ^:private default-retry-policy
   {:max-retries 2 :initial-delay-ms 200})
@@ -115,7 +117,9 @@
               (tool/serial-tool? v)
               (normalize-retry (tool/retry-spec v))
               (tool/timeout-spec v)
-              (tool/return-direct-tool? v)))
+              (tool/return-direct-tool? v)
+              ;; var 工具的校验在 tool/invoke 内做（强转 + Malli），这里不重复
+              nil))
 
 (defn- inline-tool-meta
   "内联工具（delegate-tool 等动态构建）的声明取自其 map 自身的同名键。"
@@ -124,7 +128,13 @@
               (boolean (:serial t))
               (normalize-retry (:retry t))
               (:timeout t)
-              (boolean (:return-direct t))))
+              (boolean (:return-direct t))
+              ;; 内联 / MCP 工具：外来 JSON Schema 经 fail-open 桥编译成 explainer
+              ;; （TS-04）。编译不了 / 根不是 object → nil = 该工具不校验，**不抛**
+              ;; ——第三方 schema 再怪也不该炸 build-chat-client
+              (some-> (or (:input_schema t) (:parameters t))
+                      ts/json-schema->malli
+                      m/explainer)))
 
 ;;; ============================================================
 ;;; 装配期：建表
