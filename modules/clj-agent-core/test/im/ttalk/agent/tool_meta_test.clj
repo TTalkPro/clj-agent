@@ -229,7 +229,13 @@
       (is (re-find #"a: 应 ≥ 1（实为 0）"
                    (:value (chat-client/invoke-tool k :mcpish {"a" 0} {}))))
       (is (= "ok" (:value (chat-client/invoke-tool k :mcpish {"a" 1} {}))))
-      (is (= {"a" 1} @got))))
+      (is (= {"a" 1} @got))
+      (testing "⭐ 真实形状：MCP schema 字符串键、provider 解析的参数 keyword 键（parse-string … true）"
+        ;; 2026-12-13 观澜实测：原来键形保持字符串 ⇒ 每个带必需参数的 MCP 工具都报「缺少必需参数」，handler 从没被调用
+        (is (= "ok" (:value (chat-client/invoke-tool k :mcpish {:a 1} {}))))
+        (is (= {:a 1} @got) "handler 收到原参数（校验只读不改写）")
+        (is (re-find #"a: 应 ≥ 1（实为 0）" (:value (chat-client/invoke-tool k :mcpish {:a 0} {}))))
+        (is (re-find #"缺少必需参数: a" (:value (chat-client/invoke-tool k :mcpish {} {})))))))
 
   (testing "编译不了的 schema（坏正则）→ 不校验、不炸装配"
     (let [bad {:name "bad" :description "b"
@@ -249,3 +255,47 @@
       (is (= "ran" (:value (chat-client/invoke-tool k :refy {"a" "whatever"} {}))))
       (is (re-find #"缺少必需参数: a"
                    (:value (chat-client/invoke-tool k :refy {} {})))))))
+
+(deftest inline-tool-real-world-schemas
+  (testing "嵌套对象：字符串键 schema + keyword 键参数"
+    (let [got (atom nil)
+          t {:name "nest" :description "n"
+             :parameters {"type" "object"
+                          "properties" {"o" {"type" "object"
+                                             "properties" {"k" {"type" "string"}}
+                                             "required" ["k"]}}
+                          "required" ["o"]}
+             :handler (fn [args _] (reset! got args) "ok")}
+          k (k-with t)]
+      (is (= "ok" (:value (chat-client/invoke-tool k :nest {:o {:k "v"}} {}))))
+      (is (re-find #"缺少必需参数: o.k" (:value (chat-client/invoke-tool k :nest {:o {}} {}))))))
+  (testing "可选参数给 null ≙ 没给；必需参数给 null 仍报错"
+    (let [t {:name "opt" :description "o"
+             :parameters {"type" "object"
+                          "properties" {"s" {"type" "string"} "r" {"type" "string"}}
+                          "required" ["r"]}
+             :handler (fn [_ _] "ok")}
+          k (k-with t)]
+      (is (= "ok" (:value (chat-client/invoke-tool k :opt {:r "x" :s nil} {}))))
+      (is (re-find #"r: 应为字符串" (:value (chat-client/invoke-tool k :opt {:r nil} {}))))))
+  (testing "draft-4 exclusiveMinimum: true 修饰 minimum（原来报「应 > true」全拒）"
+    (let [t {:name "d4" :description "d"
+             :parameters {"type" "object"
+                          "properties" {"n" {"type" "number" "minimum" 0 "exclusiveMinimum" true}}}
+             :handler (fn [_ _] "ok")}
+          k (k-with t)]
+      (is (= "ok" (:value (chat-client/invoke-tool k :d4 {:n 5} {}))))
+      (is (re-find #"n: 应 > 0" (:value (chat-client/invoke-tool k :d4 {:n 0} {}))))))
+  (testing "整数收 BigInteger / 3.0；枚举 1 收 1.0；数组收 java.util.ArrayList"
+    (let [t {:name "nums" :description "n"
+             :parameters {"type" "object"
+                          "properties" {"i" {"type" "integer"}
+                                        "e" {"type" "number" "enum" [1 2]}
+                                        "xs" {"type" "array" "items" {"type" "string"}}}}
+             :handler (fn [_ _] "ok")}
+          k (k-with t)]
+      (is (= "ok" (:value (chat-client/invoke-tool k :nums {:i (.pow (biginteger 2) 70)} {}))))
+      (is (= "ok" (:value (chat-client/invoke-tool k :nums {:i 3.0 :e 1.0} {}))))
+      (is (= "ok" (:value (chat-client/invoke-tool k :nums {:xs (java.util.ArrayList. ["a"])} {}))))
+      (is (re-find #"i: 应为整数" (:value (chat-client/invoke-tool k :nums {:i 3.5} {}))))
+      (is (re-find #"e: 应为枚举值之一" (:value (chat-client/invoke-tool k :nums {:e 3} {})))))))

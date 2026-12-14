@@ -220,6 +220,13 @@ JSON Schema → Malli 的桥**只做编译，不做校验**：
   降级为 `:any`**，绝不近似猜测——对第三方 schema，**假阳性（拒掉合法调用）远比假阴性严重**；
 - 编译失败 → 该工具**不校验**，不抛（外来的怪 schema 不该炸 `build-chat-client`）；
 - 键名 string / keyword 都认（MCP 形状）；args 归一化后再校验。
+  **落地口径（2026-12-13 补）**：schema 的属性名一律编成 **keyword 键**，校验前参数经
+  `tool-schema/normalize-args`（各层 map 字符串键 → keyword、`java.util.List` → vector）；handler 收到的仍是原参数。
+  1.0 首版漏了参数这一侧、又把 schema 键形「保持原样」：MCP 的 `inputSchema` 是字符串键，provider 解析的参数是
+  keyword 键（`parse-string … true`）⇒ 每个带必需参数的 MCP 工具都报「缺少必需参数」、handler 从不被调用。
+- 同样按 fail-open 收紧的几处：draft-4 布尔 `exclusiveMinimum` / `exclusiveMaximum` 修饰同侧边界（原来当数字比、全拒）；
+  可选属性给 `null` ≙ 没给（`[:maybe …]`）；`integer` 收任何整数值（BigInteger、`3.0`）；数字枚举按数值比（`1` = `1.0`）；
+  数组收任何序列；约束值本身畸形（`"minimum": "5"`、非串 `pattern`、非数组 `enum`）⇒ 忽略那一条。
 
 ### 5.3 与 `tool-args` 的关系
 

@@ -323,14 +323,23 @@
 ;;; Malli args-schema：调用前校验（deftool 选项 :args-schema）
 ;;; ============================================================
 
+(defn- normalize-known
+  "已声明参数的值归一（嵌套 map 的字符串键 → keyword、`java.util.List` → vector，见 `ts/normalize-args`）：
+   嵌套属性按 keyword 键声明，直接调用方给字符串键（没过 provider 的 keyword 化）会被报「缺少必需参数: o.city」。
+   未知键原样不动（强转的约定：未知键保留，键形也不改）。"
+  [params args]
+  (let [known (into #{} (map #(keyword (clojure.core/name (:name %)))) params)]
+    (into {} (map (fn [[k v]] [k (if (contains? known k) (ts/normalize-args v) v)])) args)))
+
 (defn- malli-args-check
-  "声明了 `:args-schema` 的工具：**强转 → 补默认值 → 合成 schema 校验**（§3.2 §3.4）。
+  "deftool 工具（每个都有生成的运行时 schema）：**强转 → 补默认值 → 合成 schema 校验**（§3.2 §3.4）。
 
    返回 {:valid … :errors […] :args 强转后的 map}。强转失败时不跑 schema——
-   报的是「应为整数（实为 \"3.5\"）」这种更精确的边界错误。"
+   报的是「应为整数（实为 \"3.5\"）」这种更精确的边界错误（不与其它错误混报，见 tool-test single-engine-verdict-matrix）。"
   [m args]
   (let [{coerced :args coerce-errors :errors}
         (ts/coerce-args (:tool/params m) (or args {}))
+        coerced (normalize-known (:tool/params m) coerced)
         ;; `:default nil` 是「可选、但无默认值」的惯用写法——nil 默认值不参与 merge，
         ;; 否则会给可选条目塞进一个 nil 值，被类型 schema 误拒。
         ;; 显式 null 已被 coerce-args 视同未给（丢掉），故直接 merge 默认值即可。
@@ -709,7 +718,10 @@
    ;; 先按 schema 校验必填参数：LLM 漏传时给出明确错误，而非进入函数体以 NPE 炸出
    ;; （:default 参数不在 required 中，不受影响）。声明了 :args-schema 的工具
    ;; 在这里同时完成**边界强转**——工具体拿到的是声明类型的干净值。
-   (let [{:keys [valid errors args]} (validate-args v (or args {}))]
+   (let [{:keys [valid errors args]} (try (validate-args v (or args {}))
+                                          ;; 校验本身出意外（不该发生）也按「参数校验失败」回，⛔ 甩出 invoke
+                                          (catch Throwable t
+                                            {:valid false :errors [(str "参数校验出错: " (ex-message t))]}))]
      (if-not valid
        {:success false
         :error (str "参数校验失败（" (count errors) " 处）：\n- "

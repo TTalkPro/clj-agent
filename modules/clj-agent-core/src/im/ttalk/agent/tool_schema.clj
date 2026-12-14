@@ -16,6 +16,11 @@
    4. `json-schema->malli`：**外来** JSON Schema（MCP / 内联工具）的 fail-open 编译桥——
       认识的关键字进 Malli，不认识的构造降级为 `:any`，编译失败返回 nil（不抛）。
 
+   **键形一律 keyword**：外来 schema 的属性名编成 keyword 键，校验前参数经 `normalize-args`
+   把各层 map 的字符串键也转成 keyword、`java.util.List` 转成 vector——MCP 的 `inputSchema`
+   是字符串键（transport 不 keyword 化），而 provider 解析出的参数是 keyword 键（`parse-string … true`），
+   两边任何一边不归一都会把必需参数全报成缺失（2026-12-13 观澜实测：MCP 工具一律「缺少必需参数」）。
+
    错误消息**随 schema 走**（Malli 的 `:error/message`）：生成器把中文消息挂在
    生成的 schema 上，作者自己写的 `:args-schema` 回落 Malli 英文原文——声明权归作者。"
   (:require [clojure.string :as str]
@@ -83,25 +88,50 @@
 ;;; 约束 → Malli schema 片段
 ;;; ============================================================
 
+;;; ============================================================
+;;; 数值工具
+;;; ============================================================
+
+(defn- integral?
+  "值是不是整数（不论类型）：long / BigInteger / BigInt / 整数值的浮点（3.0）。
+   NaN / 无穷不算。JSON 解析器遇到超出 long 的整数会给 BigInteger，malli 的 `:int` 只认定长整数，
+   直接用它会误拒（MCP 第三方 schema 违背 fail-open）。"
+  [v]
+  (cond
+    (integer? v) true
+    (and (number? v) (not (ratio? v)))
+    (let [d (double v)]
+      (and (not (Double/isNaN d)) (not (Double/isInfinite d)) (== d (Math/floor d))))
+    :else false))
+
+(defn- num-eq?
+  "枚举比较：两边都是数字 ⇒ 按数值（`1` 与 `1.0` 相等）；否则 `=`。"
+  [a b]
+  (if (and (number? a) (number? b)) (== a b) (= a b)))
+
 (defn- length-schema
   "长度约束（minLength / maxLength）→ `:fn` schema。
 
    不用 `[:string {:min n}]`：那会把「类型错」也报成「长度不足」。"
   [min-len max-len]
+  (let [min-len (when (integral? min-len) min-len)
+        max-len (when (integral? max-len) max-len)]
   (cond-> []
     (some? min-len) (conj [:fn {:error/message (str "长度应 ≥ " min-len)}
                             (fn [v] (or (not (string? v)) (>= (count v) min-len)))])
     (some? max-len) (conj [:fn {:error/message (str "长度应 ≤ " max-len)}
-                            (fn [v] (or (not (string? v)) (<= (count v) max-len)))])))
+                            (fn [v] (or (not (string? v)) (<= (count v) max-len)))]))))
 
 (defn- items-schema
   "元素数约束（minItems / maxItems）→ `:fn` schema。"
   [min-items max-items]
+  (let [min-items (when (integral? min-items) min-items)
+        max-items (when (integral? max-items) max-items)]
   (cond-> []
     (some? min-items) (conj [:fn {:error/message (str "元素数应 ≥ " min-items)}
                               (fn [v] (or (not (sequential? v)) (>= (count v) min-items)))])
     (some? max-items) (conj [:fn {:error/message (str "元素数应 ≤ " max-items)}
-                              (fn [v] (or (not (sequential? v)) (<= (count v) max-items)))])))
+                              (fn [v] (or (not (sequential? v)) (<= (count v) max-items)))]))))
 
 (defn- numeric-schema
   "数值边界 → 比较 schema。消息是中文，且**只作用于数值**（L-1 的教训：
@@ -111,6 +141,9 @@
    `[:>= 1]` 拿字符串比较会抛 ClassCastException，`:fn` 先判 `number?` 即安全降级
    （类型错由类型 schema 报，边界 schema 不添乱）。"
   [min-v max-v x-min-v x-max-v]
+  ;; 约束值本身不是数字（畸形 / 方言不同）⇒ 忽略这一条，⛔ 拿它比较（fail-open）
+  (let [num (fn [x] (when (number? x) x))
+        min-v (num min-v) max-v (num max-v) x-min-v (num x-min-v) x-max-v (num x-max-v)]
   (cond-> []
     (some? min-v)   (conj [:fn {:error/message (str "应 ≥ " min-v)}
                             (fn [v] (or (not (number? v)) (>= v min-v)))])
@@ -119,18 +152,21 @@
     (some? x-min-v) (conj [:fn {:error/message (str "应 > " x-min-v)}
                             (fn [v] (or (not (number? v)) (> v x-min-v)))])
     (some? x-max-v) (conj [:fn {:error/message (str "应 < " x-max-v)}
-                            (fn [v] (or (not (number? v)) (< v x-max-v)))])))
+                            (fn [v] (or (not (number? v)) (< v x-max-v)))]))))
 
 (defn- enum-schema
-  "枚举约束 → `:enum` schema（值集合相等判定）。"
+  "枚举约束 → 值集合判定。数字按数值比（`enum [1 2]` 收 `1.0`：JSON 里 1 与 1.0 是同一个数，
+   Clojure 的 `=` 却不等，用 `[:enum]` 会误拒）。"
   [values]
-  (when (seq values)
-    (into [:enum {:error/message "应为枚举值之一"}] values)))
+  (when (and (sequential? values) (seq values))
+    (let [vs (vec values)]
+      [:fn {:error/message "应为枚举值之一"}
+       (fn [v] (boolean (some #(num-eq? % v) vs)))])))
 
 (defn- pattern-schema
   "正则约束 → `:re` schema。非法正则**加载期**抛（fail fast）。"
   [pattern]
-  (when (some? pattern)
+  (when (string? pattern)
     [:re {:error/message (str "应匹配 /" pattern "/")}
      (re-pattern pattern)]))
 
@@ -142,12 +178,19 @@
   [kind constraints]
   (let [g (fn [k] (frag-get constraints k))]
     (cond-> []
-      (seq (g :enum)) (conj (enum-schema (g :enum)))
+      (enum-schema (g :enum)) (conj (enum-schema (g :enum)))
       (= kind :string) (into (concat
                               (when-let [s (pattern-schema (g :pattern))] [s])
                               (length-schema (g :minLength) (g :maxLength))))
-      (contains? #{:int :number} kind) (into (numeric-schema (g :minimum) (g :maximum)
-                                                          (g :exclusiveMinimum) (g :exclusiveMaximum)))
+      (contains? #{:int :number} kind)
+      (into (let [xmin (g :exclusiveMinimum) xmax (g :exclusiveMaximum)]
+              ;; draft-4：exclusiveMinimum / exclusiveMaximum 是**布尔**，修饰同侧的 minimum / maximum；
+              ;; draft-6 起才是数字。布尔 true ⇒ 那一侧改成开区间；false ⇒ 闭区间照旧
+              ;; （原来把 true 当数字比，任何值都报「应 > true」——全拒）
+              (numeric-schema (when-not (true? xmin) (g :minimum))
+                              (when-not (true? xmax) (g :maximum))
+                              (cond (number? xmin) xmin (true? xmin) (g :minimum))
+                              (cond (number? xmax) xmax (true? xmax) (g :maximum)))))
       (= kind :array) (into (items-schema (g :minItems) (g :maxItems))))))
 
 ;;; ============================================================
@@ -156,22 +199,45 @@
 
 (declare fragment->malli)
 
+(defn- key-str
+  "属性名 → 字符串（keyword 取全名，含 `/`；required 里写的是这份）。"
+  ^String [k]
+  (if (keyword? k) (subs (str k) 1) (str k)))
+
+(defn- ->key
+  "属性名 → keyword 键（与 `normalize-args` 同一种转法）。"
+  [k]
+  (if (keyword? k) k (keyword (str k))))
+
+(defn normalize-args
+  "参数 → 校验用的形状：各层 map 的字符串键转成 keyword（与 schema 一致），
+   `java.util.List`（Java 互操作 / 别的 JSON 库）转成 vector，`java.util.Map` 转成 Clojure map。
+   值本身不动。provider 解析出的参数本来就是这个形状，这里是给 MCP / 内联 / 别处直接调用的入口兜底。"
+  [x]
+  (cond
+    (map? x) (persistent! (reduce-kv (fn [m k v] (assoc! m (->key k) (normalize-args v))) (transient {}) x))
+    (instance? java.util.Map x) (normalize-args (into {} x))
+    (vector? x) (mapv normalize-args x)
+    (or (sequential? x) (instance? java.util.List x)) (mapv normalize-args x)
+    :else x))
+
 (defn- object-schema
   "对象片段 → `[:map …]` schema。
 
    `:additionalProperties false` → `{:closed true}`（多一个键即错）。
    `:required` 里的键是必需条目，其余是可选条目（`[:k {:optional true} schema]`）。"
   [fragment]
-  (let [props (or (frag-get fragment :properties) {})
-        required (set (map str (or (frag-get fragment :required) [])))
+  (let [props (let [p (frag-get fragment :properties)] (if (map? p) p {}))
+        required (let [r (frag-get fragment :required)]
+                   (set (map key-str (if (sequential? r) r []))))
         closed? (= false (frag-get fragment :additionalProperties))
         entries (mapv (fn [[k v]]
-                        ;; 键形**保持原样**：MCP 的 schema 与 args 同为字符串键，
-                        ;; 擅自 keyword 化会让「合法的嵌套调用」报缺键（违反 I-4 fail-open）
-                        (let [kk (if (keyword? k) k (str k))]
-                          (if (contains? required (name kk))
+                        ;; 键形**一律 keyword**（见 ns 头）：参数在校验前经 `normalize-args` 同样归一
+                        (let [kk (->key k)]
+                          (if (contains? required (key-str k))
                             [kk (fragment->malli v)]
-                            [kk {:optional true} (fragment->malli v)])))
+                            ;; 可选属性给 null ≙ 没给（模型常给可选参数填 null；deftool 顶层的强转也是这么认的）
+                            [kk {:optional true} [:maybe (fragment->malli v)]])))
                       props)]
     (into [:map (cond-> {:error/message "应为对象"}
                  closed? (assoc :closed true))]
@@ -189,10 +255,10 @@
     (let [kind (frag-kind fragment)
           base (case kind
                  :string  [:string {:error/message "应为字符串"}]
-                 :int     [:int {:error/message "应为整数"}]
+                 :int     [:fn {:error/message "应为整数"} integral?]
                  :number  [:fn {:error/message "应为数字"} number?]
                  :boolean [:boolean {:error/message "应为布尔值"}]
-                 :array   [:vector {:error/message "应为数组"}
+                 :array   [:sequential {:error/message "应为数组"}
                             (let [items (frag-get fragment :items)]
                               (if items (fragment->malli items) :any))]
                  :object  (object-schema fragment)
@@ -238,16 +304,38 @@
     [:and generated author]))
 
 ;;; ============================================================
+;;; 错误行里的值
+;;; ============================================================
+
+(def ^:private max-value-chars
+  "错误行里回显的值最多多少字：模型可能把整篇文件内容塞进类型错的参数，原样 pr-str 会把几十 KB 灌回上下文。"
+  200)
+
+(defn- value-str
+  "值 → 错误行里的 `pr-str`，过长截断。"
+  ^String [v]
+  (let [s (pr-str v)]
+    (if (> (count s) max-value-chars)
+      (str (subs s 0 max-value-chars) "…（共 " (count s) " 字）")
+      s)))
+
+;;; ============================================================
 ;;; 边界强转（§3.2）
 ;;; ============================================================
 
+(defn- long-or-nil
+  "整数值的数 → long；超出 64 位范围 ⇒ nil（`long` 对越界的 BigInteger / 1e20 抛 IllegalArgumentException，
+   而强转跑在 `tool/invoke` 的 try 之外，原来会把 Java 原文「Value out of range for long」甩给调用方）。"
+  [v]
+  (try (long v) (catch IllegalArgumentException _ nil)))
+
 (defn- coerce-int
   "整数值 → long。接受整数、整数值浮点、数字字符串（\"3\" / \"3.0\"）；
-   拒绝 \"3.5\" / \"abc\" / 3.5（返回 nil = 不可强转）。"
+   拒绝 \"3.5\" / \"abc\" / 3.5 / 超出 64 位范围的整数（返回 nil = 不可强转）。"
   [v]
   (cond
-    (integer? v) (long v)
-    (and (number? v) (== v (Math/floor (double v)))) (long v)
+    (integer? v) (long-or-nil v)
+    (and (number? v) (integral? v)) (long-or-nil v)
     (string? v) (let [s (str/trim v)]
                   (try
                     (if (str/includes? s ".")
@@ -291,6 +379,19 @@
     :boolean (if (some? (coerce-boolean v)) [true (coerce-boolean v)] [false nil])
     [true v]))
 
+(defn- int-overflow?
+  "强转失败的 `:int` 值是不是「是整数、只是超出 64 位」（报更准的错）。"
+  [v]
+  (boolean (or (and (number? v) (integral? v))
+               (and (string? v) (re-matches #"\s*[+-]?\d+(\.0*)?\s*" v)))))
+
+(defn- coerce-error
+  "强转失败那一行。"
+  [k kind v]
+  (str (clojure.core/name k) ": "
+       (if (and (= kind :int) (int-overflow? v)) "超出 64 位整数范围" (str "应为" (kind-label kind)))
+       "（实为 " (value-str v) "）"))
+
 (defn- param-key
   "参数键归一：keyword / 字符串 → keyword（未知键原样保留）。"
   [k]
@@ -332,9 +433,7 @@
                           (assoc acc k cv)
                           (do
                             (vswap! failed conj k)
-                            (vswap! errors conj
-                                    (str (clojure.core/name k) ": 应为" (kind-label kind)
-                                         "（实为 " (pr-str v) "）"))
+                            (vswap! errors conj (coerce-error k kind v))
                             acc))))))
                 {}
                 known)
@@ -352,10 +451,11 @@
    （`[:city 1]`），模型看了莫名其妙。"
   [in]
   (reduce (fn [acc p]
-            (cond
-              (integer? p) (str acc "[" p "]")
-              (str/blank? acc) (name p)
-              :else (str acc "." (name p))))
+            (let [seg (if (keyword? p) (key-str p) (str p))]   ;; 带 `/` 的属性名取全名（name 只剩后半段）
+              (cond
+                (integer? p) (str acc "[" p "]")
+                (str/blank? acc) seg
+                :else (str acc "." seg))))
           ""
           in))
 
@@ -376,7 +476,7 @@
                   :malli.core/missing-key (str "缺少必需参数: " path)
                   :malli.core/extra-key   (str "多余参数: " path)
                   (str where ": " (me/error-message e)
-                       (when (some? value) (str "（实为 " (pr-str value) "）")))))))
+                       (when (some? value) (str "（实为 " (value-str value) "）")))))))
        (distinct)
        (vec)))
 

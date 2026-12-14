@@ -33,6 +33,18 @@
 
 ### 🐛 修复
 
+- **MCP / 内联工具：带必需参数的一律被拒**（1.0 统一校验首版的回归，2026-12-13 观澜实测）：MCP 的 `inputSchema`
+  是字符串键，provider 解析的参数是 keyword 键，桥又「保持键形」⇒ 必需参数全报「缺少必需参数」、handler 从不被调用。
+  现在 schema 属性名一律编成 keyword，校验前参数经新函数 `tool-schema/normalize-args` 归一（各层字符串键 → keyword、
+  `java.util.List` → vector）；handler 仍收原参数。
+- **JSON Schema 桥更守 fail-open**：draft-4 布尔 `exclusiveMinimum` / `exclusiveMaximum`（原来全拒）；可选属性给 `null`
+  视同没给；`integer` 收 BigInteger 与 `3.0`；数字枚举按数值比（`1` = `1.0`）；数组收 list / `ArrayList`；
+  畸形约束值（`"minimum": "5"` 等）忽略、不再让整个 schema 编译失败。
+- **deftool 强转**：超出 64 位的整数（`1e20`、大 BigInteger）原来在 `tool/invoke` 的 try 之外抛
+  `IllegalArgumentException`（「Value out of range for long」），现在报「n: 超出 64 位整数范围」；`tool/invoke` 也接住校验本身的意外；
+  嵌套对象参数的字符串键（直接调用方没经 provider 的 keyword 化）归一成 keyword，不再报「缺少必需参数: o.city」，工具体拿到 keyword 键。
+- 错误行里回显的值超过 200 字截断（模型把整篇内容塞进类型错的参数时不再原样灌回上下文）；带 `/` 的属性名路径取全名。
+
 - **AG-UI runtime：`start-run!` / `resume-run!` / `run-detached!` 真正「立刻返回」**（观澜反馈 `feedbacks/2026-12-10-chartroom-start-run-runs-inline.md`）：
   原来 `dispatch` 在调用线程上调 `chat-async`，模型 / store 的 deferred 在挂延续之前就完成时，整轮（连工具、委派等子 agent）
   都在调用线程上跑完——HTTP 请求线程被占一整轮，调用方也拿不到句柄去 stop。现在三条入口的发起都丢到虚拟线程上

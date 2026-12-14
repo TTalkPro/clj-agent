@@ -433,3 +433,25 @@
                                      :labels ["ab"] :opts {:depth "1"} :flag true})]
       (is (false? success))
       (is (re-find #"缺少必需参数: opts\.depth|opts\.depth: 应为整数（实为 \"1\"）" error)))))
+
+;;; ============================================================
+;;; 2026-12-13：嵌套字符串键、超大整数不抛
+;;; ============================================================
+
+(deftool nested-city
+  "嵌套对象参数"
+  [[o :object "对象" :properties {:city {:type "string"}} :required ["city"]]
+   [n :int "次数"]]
+  (pr-str {:o o :n n}))
+
+(deftest nested-string-keys-are-normalized
+  (testing "直接调用方给嵌套字符串键（没经过 provider 的 keyword 化）⇒ 照样过，工具体拿到 keyword 键"
+    (let [r (tool/invoke #'nested-city {:o {"city" "pek"} :n 1})]
+      (is (:success r) (:error r))
+      (is (= {:o {:city "pek"} :n 1} (read-string (:result r)))))))
+
+(deftest huge-int-does-not-escape-invoke
+  (testing "超出 64 位的整数 ⇒ 参数校验失败，⛔ 抛 IllegalArgumentException"
+    (let [r (tool/invoke #'nested-city {:o {:city "x"} :n 1e20})]
+      (is (false? (:success r)))
+      (is (re-find #"n: 超出 64 位整数范围" (:error r))))))

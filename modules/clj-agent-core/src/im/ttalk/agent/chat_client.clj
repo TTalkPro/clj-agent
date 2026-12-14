@@ -197,7 +197,9 @@
                  ;; 内联 / MCP 工具：调用前按外来 schema 走同一引擎校验（fail-open，
                  ;; 编译不出 schema 的工具 :args-explainer 为 nil → 不校验、原样放行）
                  (if-let [lines (when-let [explain (:args-explainer tmeta)]
-                                 (-> (explain (or (:args req) {}))
+                                 ;; 参数先归一（字符串键 → keyword、List → vector）再校验：schema 那侧已是 keyword 键
+                                 ;; （ts/json-schema->malli）；handler 收到的仍是原参数
+                                 (-> (explain (ts/normalize-args (or (:args req) {})))
                                      ts/explain->lines
                                      seq))]
                    {:result (str "错误: 参数校验失败（" (count lines) " 处）：\n- "

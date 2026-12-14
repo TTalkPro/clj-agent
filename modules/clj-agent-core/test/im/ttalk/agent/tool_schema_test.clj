@@ -113,15 +113,16 @@
 ;;; ============================================================
 
 (deftest json-schema-bridge
-  (testing "MCP 形状（字符串键）能编译、能校验；键形保持字符串"
+  (testing "MCP 形状（字符串键）能编译；键形一律 keyword，参数经 normalize-args 归一后校验"
     (let [s (ts/json-schema->malli
               {"type" "object"
                "properties" {"a" {"type" "integer" "minimum" 1}}
                "required" ["a"]})]
       (is (some? s))
-      (is (m/validate s {"a" 1}))
+      (is (m/validate s {:a 1}) "provider 解析出的 keyword 键")
+      (is (m/validate s (ts/normalize-args {"a" 1})) "字符串键归一后同样能过")
       (is (= ["a: 应 ≥ 1（实为 0）"]
-             (ts/explain->lines (m/explain s {"a" 0}))))
+             (ts/explain->lines (m/explain s {:a 0}))))
       (is (= ["缺少必需参数: a"]
              (ts/explain->lines (m/explain s {}))))))
   (testing "不认识的构造降级为 :any（不误拒）"
@@ -130,8 +131,8 @@
                "properties" {"a" {"$ref" "#/$defs/x"}
                              "b" {"anyOf" [{"type" "string"} {"type" "integer"}]}}
                "required" ["a" "b"]})]
-      (is (m/validate s {"a" "anything" "b" 42}))
-      (is (m/validate s {"a" nil "b" nil}))
+      (is (m/validate s {:a "anything" :b 42}))
+      (is (m/validate s {:a nil :b nil}))
       (testing "required 仍生效（缺键照报）"
         (is (= ["缺少必需参数: a" "缺少必需参数: b"]
                (ts/explain->lines (m/explain s {})))))))
@@ -146,3 +147,48 @@
               {:type "object" :properties {:n {:type "integer" :minimum 1}}})]
       (is (m/validate s {:n 1}))
       (is (= ["n: 应 ≥ 1（实为 0）"] (ts/explain->lines (m/explain s {:n 0})))))))
+
+;;; ============================================================
+;;; 2026-12-13 深度分析修的几处（误拒合法调用 / 强转抛异常）
+;;; ============================================================
+
+(deftest normalize-args-shapes
+  (is (= {:a {:b [{:c 1}]}} (ts/normalize-args {"a" {"b" (java.util.ArrayList. [{"c" 1}])}})))
+  (is (= {:a [1 2]} (ts/normalize-args {:a '(1 2)})))
+  (is (= {:x/y 1} (ts/normalize-args {"x/y" 1})) "带 / 的属性名与 schema 同一种转法"))
+
+(deftest bridge-key-with-slash
+  (let [s (ts/json-schema->malli {"type" "object" "properties" {"x/y" {"type" "string"}} "required" ["x/y"]})]
+    (is (m/validate s (ts/normalize-args {"x/y" "v"})))
+    (is (= ["缺少必需参数: x/y"] (ts/explain->lines (m/explain s {}))))))
+
+(deftest malformed-constraints-are-ignored
+  (testing "约束值本身畸形 ⇒ 忽略那一条（fail-open），⛔ 拿它比较"
+    (let [s (ts/json-schema->malli {"type" "object"
+                                    "properties" {"n" {"type" "number" "minimum" "5"}
+                                                  "s" {"type" "string" "pattern" 5 "maxLength" "x"}
+                                                  "e" {"enum" "notalist"}}})]
+      (is (some? s))
+      (is (m/validate s {:n 1 :s "anything" :e "x"})))))
+
+(deftest draft4-exclusive-bounds
+  (let [s (ts/json-schema->malli {"type" "object"
+                                  "properties" {"n" {"type" "integer" "minimum" 1 "maximum" 9
+                                                     "exclusiveMinimum" false "exclusiveMaximum" true}}})]
+    (is (m/validate s {:n 1}) "exclusiveMinimum false ⇒ 闭区间")
+    (is (not (m/validate s {:n 9})) "exclusiveMaximum true ⇒ 9 不在里面")
+    (is (m/validate s {:n 8}))))
+
+(deftest coerce-int-overflow-does-not-throw
+  (let [p (parse '[n :int "n"])]
+    (doseq [v [1e20 (.pow (biginteger 2) 70) "99999999999999999999"]]
+      (let [{:keys [errors failed]} (ts/coerce-args p {:n v})]
+        (is (= #{:n} failed))
+        (is (re-find #"n: 超出 64 位整数范围" (first errors)) (pr-str v))))
+    (is (= {:args {:n 3} :errors [] :failed #{}} (ts/coerce-args p {:n 3.0})))))
+
+(deftest long-values-are-truncated-in-errors
+  (let [p (parse '[n :int "n"])
+        {:keys [errors]} (ts/coerce-args p {:n (apply str (repeat 1000 "x"))})]
+    (is (< (count (first errors)) 300))
+    (is (re-find #"…（共 1002 字）" (first errors)))))
