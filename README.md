@@ -182,18 +182,18 @@ clj-agent/
 
 ### 从 Clojars 安装（推荐）
 
-全部模块发布在 [im.ttalk group](https://clojars.org/groups/im.ttalk)，版本号形如 `0.5.x`（各模块同步）。最新版本见 group 页面或 [CHANGELOG.md](CHANGELOG.md)。
+全部模块发布在 [im.ttalk group](https://clojars.org/groups/im.ttalk)，版本号形如 `1.0.x`（各模块同步）。最新版本见 group 页面或 [CHANGELOG.md](CHANGELOG.md)。
 
 在 `deps.edn` 中按需引入：
 
 ```clojure
 ;; deps.edn —— 最小组合：运行时 + 一家 provider + 工具集
-{:deps {im.ttalk/clj-agent-client   {:mvn/version "0.5.447"}   ;; Agent 运行时（传递引入 core）
-        im.ttalk/clj-agent-provider {:mvn/version "0.5.447"}    ;; 厂商适配器（传递引入 http）
-        im.ttalk/clj-agent-tools    {:mvn/version "0.5.447"}}}  ;; 编码工具集
+{:deps {im.ttalk/clj-agent-client   {:mvn/version "1.0.xxx"}   ;; Agent 运行时（传递引入 core）
+        im.ttalk/clj-agent-provider {:mvn/version "1.0.xxx"}    ;; 厂商适配器（传递引入 http）
+        im.ttalk/clj-agent-tools    {:mvn/version "1.0.xxx"}}}  ;; 编码工具集
 ```
 
-> 版本 `0.5.447` 是示例——升级时以 [Clojars group 页面](https://clojars.org/groups/im.ttalk)为准，全部模块保持同一版本号。
+> 版本 `1.0.xxx` 是示例——升级时以 [Clojars group 页面](https://clojars.org/groups/im.ttalk)为准，全部模块保持同一版本号。
 
 ### 其他安装方式（本地开发 / 团队协作场景）
 
@@ -242,9 +242,9 @@ bb release core       # 或只装某一个
 
 ```clojure
 ;; deps.edn
-{:deps {im.ttalk/clj-agent-client {:mvn/version "0.5.xxx"}     ;; agent 运行时（引 core）
-        im.ttalk/clj-agent-provider {:mvn/version "0.5.xxx"}     ;; 厂商适配器
-        im.ttalk/clj-agent-tools {:mvn/version "0.5.xxx"}}}      ;; 编码工具集
+{:deps {im.ttalk/clj-agent-client {:mvn/version "1.0.xxx"}     ;; agent 运行时（引 core）
+        im.ttalk/clj-agent-provider {:mvn/version "1.0.xxx"}     ;; 厂商适配器
+        im.ttalk/clj-agent-tools {:mvn/version "1.0.xxx"}}}      ;; 编码工具集
 ```
 
 > **建议**：生产依赖用上面的 Clojars 坐标；本地开发调试用方式 A，团队共享或 CI/CD 用方式 B，需要离线使用或与 Maven 生态集成用方式 C。

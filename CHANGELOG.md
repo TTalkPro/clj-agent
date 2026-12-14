@@ -4,6 +4,33 @@
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-14（工具参数 schema 1.0 与 provider 感知的 strict）
+
+1.0 落地：**工具参数声明成为唯一事实源**——单源双投影（wire 侧手写 JSON Schema 保序不丢 description，
+运行时侧由新 ns `im.ttalk.agent.tool-schema` 把同一份声明投影成 Malli schema），校验统一走 `tool/invoke`
+一条路径，`im.ttalk.agent.tool-args` 退役。模型给的 `"3"` 在进工具体前强转成 `3`。
+
+wire 方言层从「纯函数」接到 provider：**provider 感知的 strict**（OpenAI ⇒ `:openai-strict`、
+Anthropic ⇒ `:anthropic-strict`，转不了 / 超上限按非 strict 发 + warning）、新方言 `:anthropic-strict`、
+`:input-examples` / `:wire-extra`，以及工具名规则 `^[a-zA-Z0-9_-]{1,64}$`（外来工具名由框架清洗）。
+
+各模块同步 `1.0.<git-count>`。总览：`docs/tool-schema-design.md`（1.0 重构）与
+`designs/tool-schema-wire.md`（对齐 provider 官方文档）；任务 `tasks/TS-01.md`～`tasks/TS-08.md`。
+
+### 💥 破坏性变更
+
+- **`im.ttalk.agent.tool-args` 整体退役**：`validate` / `error-lines` / `format-errors` 一并删除 ⇒
+  外部直接调用方改用 `tool/invoke`（1.1 的 JSON Schema 桥另说）。
+- **边界强转**：声明了 `:args-schema` 的工具，调用前把模型给的 `"3"` 转成 `3`
+  （`:int`→Long、`:number`→Double、`:boolean`→boolean）——工具体收到的是**声明类型的干净值**，
+  工具体里对已声明 `:int` / `:number` 参数的防御性 `parse-long` 会抛异常，需删除（迁移指南 §6.4）。
+- **工具名校验**：不合 `^[a-zA-Z0-9_-]{1,64}$` 的名字 ⇒ deftool 宏展开期抛 / `build-chat-client` 抛
+  （带建议名，**不自动改名**——prompt 里写死的工具名会失配）；外来工具（MCP / A2A / delegate）的名字
+  由框架清洗，发给模型的是清洗名，调用外部时仍用原名。
+- **外来 schema 的键形**：MCP / 内联工具的 schema 属性名一律编成 keyword，校验前参数经
+  `tool-schema/normalize-args` 归一（各层字符串键 → keyword、`java.util.List` → vector）；
+  handler 仍收原参数。
+
 ### ✨ 新增
 
 - **工具 schema 对齐 provider 文档（TS-05～TS-08，`designs/tool-schema-wire.md`）**：

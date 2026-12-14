@@ -10,7 +10,7 @@
 > strict 开不了（方言没接 provider）、`:openai-strict` 把可选参数逼成必填、没有 Anthropic 方言、工具名不查。
 > 账：[feedbacks/2026-12-14-tool-schema-vs-provider-docs.md](feedbacks/2026-12-14-tool-schema-vs-provider-docs.md)。
 > 设计：[designs/tool-schema-wire.md](designs/tool-schema-wire.md)。同一套决定在 beamai 同步做。
-> 状态：**✅ 4 项全部完成**（2026-12-14）。编号续 `TS`。
+> 状态：**✅ 4 项全部完成**（2026-12-14）。编号续 `TS`。版本升到 1.0（CHANGELOG 定版 [1.0.0] - 2026-12-14）。
 > 门禁：`bb test` + `bb check-docs` + `clojure -M:test:copilotkit --focus :examples`。
 
 | # | 任务 | 状态 |
