@@ -40,6 +40,10 @@
 
 (base/defprovider deepseek
   :base-url "https://api.deepseek.com"
+  ;; strict 工具：DeepSeek 文档要求走 beta 端点（https://api-docs.deepseek.com/guides/function_calling）；
+  ;; 这一次请求有 strict 工具才改走 /beta，其余照旧（与 beamai 3.1 一致）
+  :strict-dialect :openai-strict
+  :strict-base-url "https://api.deepseek.com/beta"
   :env-key "DEEPSEEK_API_KEY"
   :default-model "deepseek-chat"
   :require-api-key? true)

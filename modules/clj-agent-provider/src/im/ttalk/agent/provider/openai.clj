@@ -19,6 +19,8 @@
    - 流式 usage：流式缺省 `:stream-options {:include_usage true}`；
      显式 `false` / `{}` 关闭；非流式恒不发 `stream_options`
    - 私有字段逃生通道：:extra-body（直接 merge 进请求体）
+   - strict 工具：预设 `:strict-dialect :openai-strict`——声明了 `:strict true` 的工具（或宿主给
+     `:strict-tools true`）按 `:openai-strict` 变换并带 `function.strict: true`（见 schema.strict）
    - prompt caching：OpenAI 自动生效，命中 token 归一化到响应 usage 的
                      :cache-read-tokens（源自 prompt_tokens_details.cached_tokens）
 
@@ -34,4 +36,5 @@
 (base/defprovider openai
   :base-url "https://api.openai.com/v1"
   :env-key "OPENAI_API_KEY"
-  :default-model "gpt-4")
+  :default-model "gpt-4"
+  :strict-dialect :openai-strict)

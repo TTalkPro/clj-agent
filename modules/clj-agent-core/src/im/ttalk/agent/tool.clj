@@ -22,6 +22,16 @@
    支持串行标记: {:serial true}（副作用工具，批内并行时整批退化为按序执行）
    支持直接返回: {:return-direct true}（结果即最终答案，不再回灌 LLM）
    支持 Malli 参数校验: {:args-schema [:map [:city :string] …]}（见下）
+   支持 strict（provider 感知）: {:strict true}——provider 的 wire 层按自己的方言变换并带 `strict: true`
+     （OpenAI ⇒ `:openai-strict`、Anthropic ⇒ `:anthropic-strict`，不认 strict 的 provider 不带）；
+     宿主也可在 provider / 调用选项上给 `:strict-tools true` 对所有工具开，工具上显式 `:strict false` 优先。
+     变换失败 / 超上限 ⇒ 该工具按非 strict 发 + warning（不静默改语义）。见 designs/tool-schema-wire.md
+   支持参数示例: {:input-examples [{:city \"北京\"} …]}——**加载期**按运行时校验器逐个校验，
+     不合即抛；只发给 Anthropic（`input_examples`）
+   支持 wire 附加字段: {:wire-extra {:anthropic {:cache_control {…}} :openai {…}}}——原样并进对应 provider 的工具对象
+
+   **工具名**必须合 `^[a-zA-Z0-9_-]{1,64}$`（OpenAI 与 Anthropic 的交集）：deftool 的符号名含 `?` `!` `*` `.` 等
+   **宏展开期即抛**（给出建议名），不自动改名——改名会让 prompt 里写死的工具名失配。外来工具名用 `sanitize-name` 清洗。
 
    **Malli args-schema（可选）**：声明后，经 `tool/invoke`（即 chat-client 的调用路径）
    调用工具时，先在**函数体执行之前**做**边界强转 + Malli 校验**；不合法直接把
@@ -133,6 +143,120 @@
    未知类型默认映射为 \"string\""
   [t]
   (get type-mapping t "string"))
+
+;;; ============================================================
+;;; 工具名（TS-08）：OpenAI `^[a-zA-Z0-9_-]{1,64}$` 与 Anthropic `{1,128}` 的交集
+;;; ============================================================
+
+(def max-name-length
+  "工具名最长 64（OpenAI 的上限；Anthropic 是 128，取交集）。"
+  64)
+
+(def ^:private name-re #"^[a-zA-Z0-9_-]{1,64}$")
+
+(defn- name-str
+  "工具名 → 字符串（keyword / symbol 取全名，含 `/`——`name` 会丢掉前半段）。"
+  ^String [n]
+  (cond
+    (string? n) n
+    (or (keyword? n) (symbol? n)) (subs (str (if (keyword? n) n (keyword n))) 1)
+    :else (str n)))
+
+(defn valid-name?
+  "工具名合不合 wire 规则 `^[a-zA-Z0-9_-]{1,64}$`（两家 provider 的交集）。string / keyword / symbol 都认。"
+  [n]
+  (boolean (and (or (string? n) (keyword? n) (symbol? n))
+                (re-matches name-re (name-str n)))))
+
+(defn name-hash
+  "名字的 6 位十六进制哈希（SHA-256 前 3 字节）——清洗时保唯一用，跨进程稳定。"
+  ^String [s]
+  (let [md (java.security.MessageDigest/getInstance "SHA-256")
+        bs (.digest md (.getBytes (str s) "UTF-8"))]
+    (apply str (map #(format "%02x" (bit-and (long %) 0xff)) (take 3 bs)))))
+
+(defn- with-hash
+  "base 截到能放下 `_` + 6 位哈希的长度再接上哈希。"
+  [^String base salt]
+  (str (subs base 0 (min (count base) (- max-name-length 7))) "_" (name-hash salt)))
+
+(defn sanitize-name
+  "外来工具名（MCP / A2A / delegate）→ 合法 wire 名：非法字符换 `_`；超 64 截断并加 `_` + 6 位哈希（按原名算，保唯一）；
+   空名 ⇒ `\"tool\"`。合法的名字原样返回。
+
+   撞名（同一注册表里两个外来工具清洗后同名）由 `build-chat-client` 再加哈希，见 `tool-registry`。"
+  [n]
+  (let [original (name-str n)]
+    (if (valid-name? original)
+      original
+      (let [s (if (empty? original) "tool" (clojure.string/replace original #"[^a-zA-Z0-9_-]" "_"))]
+        (if (> (count s) max-name-length)
+          (with-hash s original)
+          s)))))
+
+(defn collision-name
+  "清洗后撞名时的改名：`base` 截短后接 `_` + 哈希（按原名 + 第几次尝试算）。"
+  [base original attempt]
+  (with-hash (name-str base) (str (name-str original) "#" attempt)))
+
+(defn suggest-name
+  "给自己声明的非法工具名一个建议名（报错消息用）：连续的非法字符并成一个 `_`、去掉首尾 `_`、截到 64。"
+  [n]
+  (let [s (-> (name-str n)
+              (clojure.string/replace #"[^a-zA-Z0-9_-]+" "_")
+              (clojure.string/replace #"^_+|_+$" ""))
+        s (if (empty? s) "tool" s)]
+    (subs s 0 (min (count s) max-name-length))))
+
+(defn check-name!
+  "自己声明的工具名（deftool / 手写内联工具）不合法 ⇒ 抛 ex-info（带建议名）。label 是出错时点名的对象。"
+  [label n]
+  (when-not (valid-name? n)
+    (let [suggested (suggest-name n)]
+      (throw (ex-info (str label " 的名字 " (pr-str (name-str n)) " 不合工具名规则 ^[a-zA-Z0-9_-]{1,64}$"
+                           "（OpenAI / Anthropic 都会 400）；建议改成 " (pr-str suggested)
+                           "——框架不自动改名：prompt 里写死的工具名会失配")
+                      {:tool (name-str n) :suggested suggested :reason :invalid-tool-name})))))
+
+;;; ============================================================
+;;; wire 附加声明（TS-07）：:strict / :input-examples / :wire-extra
+;;; ============================================================
+
+(def wire-attr-keys
+  "工具上与 wire 相关的声明键（deftool 选项 / 内联工具 map 的键）。provider 的 wire 层读它们，
+   **不会原样发出去**。"
+  [:strict :input-examples :wire-extra])
+
+(defn check-wire-attrs!
+  "校验工具的 wire 声明，非法即抛（deftool 加载期 / 内联工具装配期）：
+   - `:strict` 只能是 nil / true / false；
+   - `:wire-extra` 是 `{:anthropic map :openai map}`（只认这两个键）；
+   - `:input-examples` 是 map 的序列；每个例子交给 `validate`（`(fn [example] -> 错误行向量 | nil)`）校验，
+     不合即抛——Anthropic 对不合 input_schema 的例子回 400，早报早好；
+   - 显式 `:strict true` 又带 `:wire-extra {:anthropic {:allowed_callers …}}` ⇒ 抛（Anthropic：strict 工具不能程序化调用）。"
+  [label {:keys [strict input-examples wire-extra]} validate]
+  (when-not (or (nil? strict) (boolean? strict))
+    (throw (ex-info (str label " 的 :strict 只能是 true / false，实为 " (pr-str strict)) {:strict strict})))
+  (when (some? wire-extra)
+    (when-not (and (map? wire-extra)
+                   (every? #{:anthropic :openai} (keys wire-extra))
+                   (every? map? (vals wire-extra)))
+      (throw (ex-info (str label " 的 :wire-extra 应为 {:anthropic {…} :openai {…}}，实为 " (pr-str wire-extra))
+                      {:wire-extra wire-extra}))))
+  (when (and (true? strict) (some? (get-in wire-extra [:anthropic :allowed_callers])))
+    (throw (ex-info (str label " 声明了 :strict true，又在 :wire-extra 里带 allowed_callers——"
+                         "Anthropic 的 strict 工具不能程序化调用（代码执行），二选一")
+                    {:strict strict :wire-extra wire-extra})))
+  (when (some? input-examples)
+    (when-not (and (sequential? input-examples) (every? map? input-examples))
+      (throw (ex-info (str label " 的 :input-examples 应为参数 map 的序列，实为 " (pr-str input-examples))
+                      {:input-examples input-examples})))
+    (doseq [[i ex] (map-indexed vector input-examples)
+            :let [errors (seq (validate ex))]
+            :when errors]
+      (throw (ex-info (str label " 的 :input-examples 第 " (inc i) " 个不合参数 schema：\n- "
+                           (clojure.string/join "\n- " errors))
+                      {:example ex :errors (vec errors)})))))
 
 ;;; ============================================================
 ;;; 参数解析
@@ -273,10 +397,18 @@
    {:name         \"函数名\"
     :description  \"描述\"
     :input_schema {:type \"object\" :properties {...} :required [...]}}"
-  [fn-name description parsed-params]
-  {:name         (name fn-name)
-   :description  description
-   :input_schema (params->json-schema parsed-params)})
+  ([fn-name description parsed-params]
+   (build-tool-schema fn-name description parsed-params nil))
+  ([fn-name description parsed-params {:keys [strict input-examples wire-extra]}]
+   (cond-> {:name         (name fn-name)
+            :description  description
+            :input_schema (params->json-schema parsed-params)}
+     ;; wire 声明只在声明了时才出现（provider 的 wire 层读它们，见 wire-attr-keys）
+     (some? strict)       (assoc :strict strict)
+     (seq input-examples) (assoc :input-examples (vec input-examples))
+     (some? wire-extra)   (assoc :wire-extra wire-extra))))
+
+(declare malli-args-check)
 
 (defn tool-meta
   "运行时构建 deftool 的元数据片段：{:tool/schema … :tool/params […] :tool/args-* …}
@@ -305,19 +437,26 @@
   ([fn-name description params args-schema]
    (tool-meta fn-name description params args-schema nil))
   ([fn-name description params args-schema defaults]
+   (tool-meta fn-name description params args-schema defaults nil))
+  ([fn-name description params args-schema defaults wire-attrs]
    (let [parsed (mapv parse-param params)
          ;; 单源双投影（§3.4）：声明生成的运行时 schema 与作者 schema 合成，
          ;; 作者 schema 不能放宽声明里的约束
          runtime-schema (ts/compose-schema
                           (ts/params->malli-schema parsed)
-                          args-schema)]
-     (cond-> {:tool/schema (build-tool-schema fn-name description parsed)
-              :tool/params parsed
-              :tool/runtime-schema runtime-schema
-              :tool/args-validator (m/validator runtime-schema)
-              :tool/args-explainer (m/explainer runtime-schema)
-              :tool/defaults defaults}
-       args-schema (assoc :tool/args-schema args-schema)))))
+                          args-schema)
+         meta (cond-> {:tool/schema (build-tool-schema fn-name description parsed wire-attrs)
+                       :tool/params parsed
+                       :tool/runtime-schema runtime-schema
+                       :tool/args-validator (m/validator runtime-schema)
+                       :tool/args-explainer (m/explainer runtime-schema)
+                       :tool/defaults defaults}
+                args-schema (assoc :tool/args-schema args-schema))]
+     ;; wire 声明（含 :input-examples）在**加载期**校验：例子走与调用同一条路（强转 → 补默认值 → 合成 schema）
+     (check-wire-attrs! (str "工具 " (name fn-name)) wire-attrs
+                        (fn [example] (let [r (malli-args-check meta example)]
+                                        (when-not (:valid r) (:errors r)))))
+     meta)))
 
 ;;; ============================================================
 ;;; Malli args-schema：调用前校验（deftool 选项 :args-schema）
@@ -340,6 +479,9 @@
   (let [{coerced :args coerce-errors :errors}
         (ts/coerce-args (:tool/params m) (or args {}))
         coerced (normalize-known (:tool/params m) coerced)
+        ;; 可选属性给 null ≙ 没给——顶层已由 coerce-args 丢掉，这里补上嵌套层
+        ;; （strict 下可选参数改成了可空，模型会给 null）
+        coerced (ts/strip-optional-nils (get-in m [:tool/schema :input_schema]) coerced)
         ;; `:default nil` 是「可选、但无默认值」的惯用写法——nil 默认值不参与 merge，
         ;; 否则会给可选条目塞进一个 nil 值，被类型 schema 误拒。
         ;; 显式 null 已被 coerce-args 视同未给（丢掉），故直接 merge 默认值即可。
@@ -408,10 +550,12 @@
   (let [;; 分离选项 map 和函数体
         [opts body] (if (and (map? (first body))
                              (some #{:sensitive :timeout :category :context :tags :serial :retry
-                                     :return-direct :args-schema}
+                                     :return-direct :args-schema :strict :input-examples :wire-extra}
                                    (keys (first body))))
                       [(first body) (rest body)]
                       [{} body])
+        ;; 工具名：宏展开期就查（不合法即抛，给建议名；不自动改名）
+        _ (check-name! (str "deftool " fn-name) (name fn-name))
         ;; 解析参数定义
         parsed-params (mapv parse-param params)
         ;; schema 在加载期由**参数声明本身**重建（AOT 下常量 map 会被重排，见 tool-meta）。
@@ -506,7 +650,10 @@
                                             ;; 在**加载期**求值并编译——与参数声明
                                             ;; 按数据引号传递不同
                                             ~(:args-schema opts)
-                                            ~kw-defaults))))))
+                                            ~kw-defaults
+                                            ;; wire 声明（:strict / :input-examples / :wire-extra）：
+                                            ;; 加载期求值，进 :tool/schema，例子在加载期校验
+                                            ~(not-empty (select-keys opts wire-attr-keys))))))))
 
 ;;; ============================================================
 ;;; Tool Var 元数据查询

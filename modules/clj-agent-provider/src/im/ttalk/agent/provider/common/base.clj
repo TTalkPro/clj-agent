@@ -49,16 +49,38 @@
 
    返回：
    配置 atom"
-  [provider-name base-url env-key & {:keys [endpoint timeout default-model]
+  [provider-name base-url env-key & {:keys [endpoint timeout default-model strict-dialect strict-base-url]
                                       :or {endpoint "/chat/completions"
                                            timeout 120000}}]
-  (atom {:provider-name provider-name
-         :api-key (System/getenv env-key)
-         :env-key env-key
-         :base-url base-url
-         :endpoint endpoint
-         :timeout timeout
-         :default-model default-model}))
+  (atom (cond-> {:provider-name provider-name
+                 :api-key (System/getenv env-key)
+                 :env-key env-key
+                 :base-url base-url
+                 :endpoint endpoint
+                 :timeout timeout
+                 :default-model default-model}
+          ;; provider 认的 strict 方言（预设声明；缺省不认 ⇒ 工具不带 strict）
+          strict-dialect (assoc :strict-dialect strict-dialect)
+          ;; 认 strict 但 strict 只在另一个端点生效（DeepSeek：/beta）——带 strict 工具的请求改走这里
+          strict-base-url (assoc :strict-base-url strict-base-url))))
+
+(def ^:private strict-config-keys
+  "provider 实例 config 里与 strict 相关、要并进每次调用 config 的键（调用 config 优先）。"
+  [:strict-dialect :strict-tools])
+
+(defn- join-url
+  "base-url + endpoint（去 base 尾斜线、补 endpoint 头斜线）。"
+  [base-url endpoint]
+  (let [base (str/replace (or base-url "") #"/+$" "")
+        ep (if (str/starts-with? (or endpoint "") "/") endpoint (str "/" endpoint))]
+    (str base ep)))
+
+(defn- strict-call-config
+  "并进每次调用 config 的 strict 键；provider 声明了 `:strict-base-url` 时另给 `:strict-api-url`
+   （带 strict 工具的请求改走的完整 URL，见 compat/effective-api-url）。"
+  [cfg]
+  (cond-> (select-keys cfg strict-config-keys)
+    (:strict-base-url cfg) (assoc :strict-api-url (join-url (:strict-base-url cfg) (:endpoint cfg)))))
 
 (defn update-config!
   "更新配置
@@ -120,7 +142,7 @@
       (get-api-url config)
       (get-api-key config)
       ;; provider 名下发给 compat：错误归一（:provider）与业务码表认家都靠它
-      (merge {:provider-name (:provider-name cfg)} llm-config)
+      (merge {:provider-name (:provider-name cfg)} (strict-call-config cfg) llm-config)
       messages
       tools
       {:timeout (:timeout cfg)})))
@@ -143,7 +165,7 @@
       (get-api-url config)
       (get-api-key config)
       ;; provider 名下发给 compat：错误归一（:provider）与业务码表认家都靠它
-      (merge {:provider-name (:provider-name cfg)} llm-config)
+      (merge {:provider-name (:provider-name cfg)} (strict-call-config cfg) llm-config)
       messages
       tools
       on-token
@@ -161,7 +183,7 @@
       (get-api-url config)
       (get-api-key config)
       ;; provider 名下发给 compat：错误归一（:provider）与业务码表认家都靠它
-      (merge {:provider-name (:provider-name cfg)} llm-config)
+      (merge {:provider-name (:provider-name cfg)} (strict-call-config cfg) llm-config)
       messages
       tools
       {:timeout (:timeout cfg)})))
@@ -174,7 +196,7 @@
       (get-api-url config)
       (get-api-key config)
       ;; provider 名下发给 compat：错误归一（:provider）与业务码表认家都靠它
-      (merge {:provider-name (:provider-name cfg)} llm-config)
+      (merge {:provider-name (:provider-name cfg)} (strict-call-config cfg) llm-config)
       messages
       tools
       on-token
@@ -270,6 +292,10 @@
    - :endpoint       API 端点路径（默认 \"/chat/completions\"）
    - :timeout        请求超时毫秒（默认 120000）
    - :default-model  默认模型名
+   - :strict-dialect 该 provider 认的 strict 方言（如 OpenAI 官方 `:openai-strict`）；不给 = 不认 strict，
+                     工具一律不带 `strict`（宿主可在 create-provider 选项里覆盖）
+   - :strict-base-url strict 只在另一个基础 URL 生效时给（DeepSeek：`https://api.deepseek.com/beta`）——
+                     这一次请求里有工具带 `strict: true` 才改走它，其余请求照旧
    - :api-key        预置 API Key（如本地 Ollama 用 \"ollama\"）
    - :require-api-key?  创建时校验 api-key 非空，缺失抛错（gemini/mistral）
    - :require-model?    创建时校验 :model 必填，缺失抛错（ollama）
@@ -281,7 +307,7 @@
      :default-model \"gpt-4\")
 
    生成：default-config、call-<name>{,-stream,-async,-stream-async}、create-provider。"
-  [provider-name & {:keys [base-url env-key endpoint timeout default-model
+  [provider-name & {:keys [base-url env-key endpoint timeout default-model strict-dialect strict-base-url
                            api-key require-api-key? require-model?]
                     :or {endpoint "/chat/completions"
                          timeout 120000}}]
@@ -302,7 +328,9 @@
          (let [~cfg (make-config ~(keyword provider-name) ~base-url ~env-key
                                  :endpoint ~endpoint
                                  :timeout ~timeout
-                                 :default-model ~default-model)]
+                                 :default-model ~default-model
+                                 :strict-dialect ~strict-dialect
+                                 :strict-base-url ~strict-base-url)]
            ~@(when api-key [`(update-config! ~cfg {:api-key ~api-key})])
            ~cfg))
 

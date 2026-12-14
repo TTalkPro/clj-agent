@@ -92,3 +92,21 @@
     (is (= (mt/server-hash {:url "http://a/mcp"}) (mt/server-hash {:url "http://a/mcp"})))
     (is (not= (mt/server-hash {:url "http://a/mcp"}) (mt/server-hash {:url "http://b/mcp"})))
     (is (string? (mt/server-hash {:command ["npx" "x"]})))))
+
+(deftest tool-name-sanitized-test
+  (testing "TS-08：server 给的名字不合 ^[a-zA-Z0-9_-]{1,64}$ ⇒ 发给模型的名字清洗，调 server 用原名"
+    (let [log (atom [])
+          c (connected log)
+          t (mt/->inline-tool c {"name" "a.b/c" "description" "带点和斜杠"
+                                 "inputSchema" {"type" "object" "properties" {}}})]
+      (is (= "a_b_c" (:name t)))
+      (is (= "a_b_c" (:wire-name t)))
+      (is (= "a.b/c" (:original-name t)))
+      ((:handler t) {} {})
+      (is (= "a.b/c" (get-in (last @log) ["params" "name"])) "server 收到原名")))
+  (testing "合法的名字原样；超 64 截断 + 6 位哈希；空名 ⇒ tool"
+    (is (= "get_stock" (mt/wire-name "get_stock")))
+    (is (= "tool" (mt/wire-name "")))
+    (let [n (mt/wire-name (apply str (repeat 70 "x")))]
+      (is (= 64 (count n)))
+      (is (re-matches #"x{57}_[0-9a-f]{6}" n)))))

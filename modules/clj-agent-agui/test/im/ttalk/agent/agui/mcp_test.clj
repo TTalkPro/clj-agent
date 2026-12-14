@@ -6,7 +6,8 @@
   (:require [clojure.test :refer [deftest is testing]]
             [im.ttalk.agent.agui.mcp :as agui-mcp]
             [im.ttalk.agent.mcp.protocol :as p]
-            [im.ttalk.agent.mcp.tools :as mcp-tools]))
+            [im.ttalk.agent.mcp.tools :as mcp-tools]
+            [im.ttalk.agent.tool :as tool]))
 
 (def ^:private wire-tools
   [{"name" "get_stock" "description" "查股价"
@@ -102,3 +103,9 @@
     (testing "认不出的 server"
       (is (re-find #"Unknown server"
                    (:error (agui-mcp/proxy-request servers {:serverId "nope" :method "ping"})))))))
+
+(deftest mcp-wire-name-matches-core-sanitize-test
+  (testing "clj-agent-mcp 不依赖 core，工具名清洗抄了一份：两边必须逐字一致（TS-08）"
+    (doseq [n ["get_stock" "a.b/c" "" "名字" "srv.tool-name" (apply str (repeat 70 "x"))
+               (apply str "server/" (repeat 80 "y"))]]
+      (is (= (tool/sanitize-name n) (mcp-tools/wire-name n)) (pr-str n)))))

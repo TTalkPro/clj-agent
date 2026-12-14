@@ -31,7 +31,7 @@ legacy 语义继续保留；这不是一次破坏性替换。
 | `im.ttalk.agent.mcp.protocol` | **纯数据**：方法名、`_meta` 键、错误码、版本、信封构造与解析。零 I/O |
 | `im.ttalk.agent.mcp.transport` | Streamable HTTP 与 stdio。**`(fn [msg] resp)` 也是合法传输** |
 | `im.ttalk.agent.mcp.client` | 双时代客户端：判时代、`tools/*`、`resources/*`、`prompts/*`、翻页 |
-| `im.ttalk.agent.mcp.tools` | MCP 工具 → clj-agent 内联工具（含 MCP Apps 的 UI 资源标记） |
+| `im.ttalk.agent.mcp.tools` | MCP 工具 → clj-agent 内联工具（含 MCP Apps 的 UI 资源标记；工具名清洗 `wire-name`，调用用原名） |
 | `im.ttalk.agent.mcp.server` | 服务端：`handle-message` 纯函数 + stdio 循环 + `serve-subscription!`（边取边写） |
 | `im.ttalk.agent.mcp.notifier` | 服务端推送的广播 hub：`tools-changed!` 等通知所有监听者（modern listen 流、legacy 推送流） |
 | `im.ttalk.agent.mcp.skills` | Skills 扩展（SEP-2640）的纯数据那一半：规范化、frontmatter、清单项、宿主侧校验 |
@@ -277,7 +277,11 @@ skill 是一棵文件：`skill://<skill-path>/SKILL.md` 加若干附属文件。
    JSON-RPC 错误是"我们之间说话出了问题"（抛出来）。两者在客户端与服务端都分开；
 4. **服务端默认不外泄异常消息**。对面是外部客户端，异常消息里常有路径与内部结构；
    缺省只回类名，完整消息进日志。本地开发用 `:expose-error-messages? true`；
-5. **兼容边界**：modern client 是可选路径；钉住 legacy `:protocol-version` 或对面
+5. **工具名清洗**。server 给的名字常带 `.` `/`（`server.tool`），而 OpenAI / Anthropic 只认 `^[a-zA-Z0-9_-]{1,64}$`：
+   内联工具的 `:name` 是 `mcp-tools/wire-name` 清洗过的（`a.b/c` → `a_b_c`，超 64 截断 + 6 位哈希），`:original-name`
+   是原名，**调 server 用原名**。算法与 core 的 `tool/sanitize-name` 逐字相同；清洗后撞名由 `build-chat-client` 加哈希改名。
+   `available?` 认 wire 名也认原名；
+6. **兼容边界**：modern client 是可选路径；钉住 legacy `:protocol-version` 或对面
    不支持 discovery 时继续走 `initialize`。server 仍接受 legacy `initialize`。
    OAuth 框架未实现，token 先放 `:headers`。Tasks / Apps / Events 扩展和完整
    OAuth flow 明确不在本轮范围。HTTP server→client 请求要靠调用方接住 streaming

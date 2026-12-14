@@ -242,6 +242,17 @@ Simultaneously defines a Clojure function and generates an LLM tool schema:
   (body ...))
 
 ;; Supported parameter types: :string :int :float :boolean :array :object
+
+;; Optional: :strict true      ;; provider-aware strict — the provider's wire layer picks its own
+                                 ;; dialect (OpenAI ⇒ :openai-strict, Anthropic ⇒ :anthropic-strict)
+;; Optional: :input-examples [{:city "Beijing"}] ;; validated at load time; sent to Anthropic only
+;; Optional: :wire-extra {:anthropic {...}}      ;; merged verbatim into that provider's tool object
+
+;; Tool names must match ^[a-zA-Z0-9_-]{1,64}$ (the OpenAI / Anthropic intersection):
+;; an invalid deftool symbol name throws at macro-expansion time, an invalid hand-written
+;; inline tool name makes build-chat-client throw. External tools (MCP / A2A / delegate)
+;; are sanitized by the framework; the map carries :wire-name / :original-name and calls
+;; still use the original name.
 ```
 
 ### ChatClient API

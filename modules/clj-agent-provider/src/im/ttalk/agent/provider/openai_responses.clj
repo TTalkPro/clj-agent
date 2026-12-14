@@ -13,6 +13,7 @@
             [im.ttalk.agent.provider.http.client :as http]
             [im.ttalk.agent.provider.http.stream-client :as stream-client]
             [im.ttalk.agent.provider.schema.openai :as schema]
+            [im.ttalk.agent.provider.schema.strict :as strict]
             [im.ttalk.agent.provider.stream.openai-responses :as stream]
             [im.ttalk.agent.provider.wire.openai-responses :as wire]))
 
@@ -131,7 +132,8 @@
   "最终请求体：build-params → 流式补 `:stream true` → 宿主钩子 `:configure-request`
    （common.request-hook；与 OpenAI 兼容线同一语义）。"
   [cfg messages tools stream?]
-  (let [tool-schemas (schema/tools->schemas tools)
+  (let [;; provider 感知的 strict（TS-07）：Responses 缺省 :openai-strict（:strict-dialect 可覆盖，含显式 nil）
+        tool-schemas (schema/tools->schemas tools (strict/opts cfg :openai-strict))
         input (wire/neutral->wire (:system-prompt cfg) messages)]
     (hook/apply-hook cfg
                      (cond-> (build-params cfg input (wire/tools->wire tool-schemas))

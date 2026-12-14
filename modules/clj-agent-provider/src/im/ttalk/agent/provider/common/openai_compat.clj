@@ -21,6 +21,7 @@
             [im.ttalk.agent.provider.common.thinking :as thinking]
             [im.ttalk.agent.provider.common.request-hook :as hook]
             [im.ttalk.agent.provider.schema.openai :as schema]
+            [im.ttalk.agent.provider.schema.strict :as strict]
             [im.ttalk.agent.provider.stream.openai :as stream]
             [im.ttalk.agent.filter :as flt]
             [im.ttalk.agent.model.error :as errors]))
@@ -159,6 +160,23 @@
                    (cond-> (build-params config messages tool-schemas stream?)
                      stream? (assoc :stream true))))
 
+(defn effective-api-url
+  "这一次请求实际发往的 URL：config 带 `:strict-api-url`（provider 声明 strict 只在另一个端点生效，
+   如 DeepSeek 的 /beta）且有工具带 `strict: true` ⇒ 改走它；否则原 api-url。"
+  [api-url config tool-schemas]
+  (if (and (:strict-api-url config)
+           (some #(true? (get-in % [:function :strict])) tool-schemas))
+    (:strict-api-url config)
+    api-url))
+
+(defn wire-tools
+  "工具列表 → OpenAI wire 工具（provider 感知的 strict，TS-07）。
+
+   方言由 config 的 `:strict-dialect` 定（OpenAI 官方预设 `:openai-strict`，其余 OpenAI 兼容缺省 nil = 不认 strict）；
+   `:strict-tools true` 对所有工具开 strict，工具上显式 `:strict` 优先。见 `schema.strict`。"
+  [config tools]
+  (schema/tools->schemas tools (strict/opts config nil)))
+
 ;;; ============================================================
 ;;; 消息构建
 ;;; ============================================================
@@ -210,7 +228,7 @@
              [{:role \"user\" :content \"你好\"}]
              [])"
   [api-url api-key config messages tools & [opts]]
-  (let [tool-schemas (schema/tools->schemas tools)
+  (let [tool-schemas (wire-tools config tools)
         params (request-body config messages tool-schemas false)
         timeout (or (:timeout opts) 120000)
         headers (merge {"Authorization" (str "Bearer " api-key)}
@@ -219,7 +237,7 @@
         ;; 无重试：重试已上移到 ChatModel（`im.ttalk.agent.retry`）。provider
         ;; 只负责「发这一次请求 + 把失败翻成 canonical error」——两层各 retry
         ;; 一次会让实际次数变成 m×n，且下层重试对上层的 :on-retry 不可见。
-        response (http/post api-url
+        response (http/post (effective-api-url api-url config tool-schemas)
                             :headers headers
                             :body params
                             :timeout timeout
@@ -253,7 +271,7 @@
        (print token)
        (flush)))"
   [api-url api-key config messages tools on-token & [opts]]
-  (let [tool-schemas (schema/tools->schemas tools)
+  (let [tool-schemas (wire-tools config tools)
         params (request-body config messages tool-schemas true)
         ;; 真流式：长生成给足超时（java.net.http 的 timeout 是 total）
         timeout (or (:timeout opts) 300000)
@@ -264,7 +282,7 @@
     ;; java.net.http 真增量传输：on-token 随每行 SSE 实时触发；
     ;; 同步编排（promise/cancel/分派）统一在 post-stream-sync。
     (stream-client/post-stream-sync
-      api-url
+      (effective-api-url api-url config tool-schemas)
       {:headers headers :body params :timeout timeout
        :http-transport (:http-transport config)
        :parse-fn stream/parse-sse-line
@@ -296,13 +314,13 @@
    参数与语义同 `call-api`；失败落 error channel（canonical error）。
    **无重试**：重试在 ChatModel 层（`im.ttalk.agent.retry/run-async`）。"
   [api-url api-key config messages tools & [opts]]
-  (let [tool-schemas (schema/tools->schemas tools)
+  (let [tool-schemas (wire-tools config tools)
         params (request-body config messages tool-schemas false)
         timeout (or (:timeout opts) 120000)
         headers (merge {"Authorization" (str "Bearer " api-key)}
                        (:extra-headers config)
                        (:extra-headers opts))]
-    (flt/fmap (http/post-deferred api-url
+    (flt/fmap (http/post-deferred (effective-api-url api-url config tool-schemas)
                                   :headers headers
                                   :body params
                                   :timeout timeout
@@ -318,7 +336,7 @@
    参数与语义同 `call-api-stream`（含 `:retry` 的建链重试与取消），
    只是不阻塞调用线程。⚠️ on-token 在传输层 executor 上派发，不是调用线程。"
   [api-url api-key config messages tools on-token & [opts]]
-  (let [tool-schemas (schema/tools->schemas tools)
+  (let [tool-schemas (wire-tools config tools)
         params (request-body config messages tool-schemas true)
         timeout (or (:timeout opts) 300000)
         headers (merge {"Authorization" (str "Bearer " api-key)}
@@ -326,7 +344,7 @@
                        (:extra-headers opts))
         {:keys [process-fn get-id get-model]} (stream/make-stream-processor)]
     (stream-client/post-stream-deferred
-      api-url
+      (effective-api-url api-url config tool-schemas)
       {:headers headers :body params :timeout timeout
        :http-transport (:http-transport config)
        :parse-fn stream/parse-sse-line

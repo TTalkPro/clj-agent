@@ -4,7 +4,8 @@
    谁要把它接进 agent，谁自己 conj 进 `:tools`。模型因此可以把子任务委派给别的 agent。"
   (:require [clojure.string :as str]
             [im.ttalk.agent.a2a.client :as client]
-            [im.ttalk.agent.a2a.convert :as c]))
+            [im.ttalk.agent.a2a.convert :as c]
+            [im.ttalk.agent.tool :as tool]))
 
 (set! *warn-on-reflection* true)
 
@@ -27,11 +28,16 @@
 (defn remote-agent-tool
   "远端 A2A agent ⇒ clj-agent 内联工具 `{:name :description :input_schema :handler :timeout}`。
    参数：message（必需）、context_id / task_id（可选：续接远端会话 / 回答远端的追问）。
-   opts：:name（缺省 \"ask_<名片 name>\"）:description（缺省取名片 description）:timeout（缺省 120000）。"
+   opts：:name（缺省 \"ask_<名片 name>\"）:description（缺省取名片 description）:timeout（缺省 120000）。
+
+   工具名是**外来**的（取自远端名片或宿主给的名字）：发给模型前经 `tool/sanitize-name` 清洗
+   （非法字符 → `_`、超 64 截断 + 哈希），`:original-name` 记着清洗前的名字。"
   [cl {:keys [name description timeout]}]
   (let [card (:card cl)
         nm (or name (str "ask_" (str/replace (str/lower-case (str (get card "name" "remote_agent"))) #"[^a-z0-9_]+" "_")))]
-    {:name nm
+    {:name (tool/sanitize-name nm)
+     :wire-name (tool/sanitize-name nm)
+     :original-name nm
      :description (or description (get card "description") "Send a message to a remote A2A agent and return its reply.")
      :timeout (or timeout 120000)
      :input_schema {:type "object"

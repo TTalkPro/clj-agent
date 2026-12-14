@@ -81,6 +81,7 @@
             [im.ttalk.agent.provider.common.rate-limit :as rate-limit]
             [im.ttalk.agent.provider.common.thinking :as thinking]
             [im.ttalk.agent.provider.schema.anthropic :as schema]
+            [im.ttalk.agent.provider.schema.strict :as strict]
             [im.ttalk.agent.provider.wire.anthropic :as wire]
             [im.ttalk.agent.provider.stream.anthropic :as stream]))
 
@@ -329,6 +330,21 @@
     :none {:type "none"}
     tc))
 
+(defn- native?
+  "是不是 Anthropic 官方端点（provider 名缺省 / 为 :anthropic）。MiniMax、智谱等兼容端点复用本 provider，
+   但不保证认 strict 与 input_examples——拿不准的缺省不带（designs/tool-schema-wire.md §1）。"
+  [config]
+  (= :anthropic (:provider-name config :anthropic)))
+
+(defn- strict-opts
+  "本次请求的 strict 选项：官方端点缺省 `:anthropic-strict`（`:strict-dialect` 可覆盖，含显式 nil）；
+   `input_examples` 只发官方端点（`:input-examples?` 可覆盖）。"
+  [config]
+  (assoc (strict/opts config (when (native? config) :anthropic-strict))
+         :input-examples? (if (contains? config :input-examples?)
+                            (boolean (:input-examples? config))
+                            (native? config))))
+
 (defn- merge-tools
   "把 config 里**预置的 wire 工具**（`web_search` 一类）与本次调用下发的 schema
    合成一份，**按 `:name` 去重**，且两边都过一遍归一化。
@@ -346,13 +362,17 @@
 
    OpenAI 兼容那条路只读第三个参数（`common/openai_compat` 的 build-params），
    从来没有这个问题——本函数是把 Anthropic 这条路拉回同一个语义。"
-  [config-tools tool-schemas]
-  (reduce (fn [acc t]
-            (if (and (:name t) (some #(= (:name %) (:name t)) acc))
-              acc
-              (conj acc t)))
-          (vec (schema/tools->schemas (vec config-tools)))
-          tool-schemas))
+  ([config-tools tool-schemas]
+   (merge-tools config-tools tool-schemas {:dialect nil}))
+  ([config-tools tool-schemas strict-opts]
+   ;; config 那份与本次调用的 schema 按**同一份** strict 选项转换——否则 config 那份（非 strict）
+   ;; 先进 acc，去重时把 strict 版挤掉
+   (reduce (fn [acc t]
+             (if (and (:name t) (some #(= (:name %) (:name t)) acc))
+               acc
+               (conj acc t)))
+           (vec (schema/tools->schemas (vec config-tools) strict-opts))
+           tool-schemas)))
 
 (defn- build-params
   "构建 Anthropic API 请求参数
@@ -375,7 +395,7 @@
   [{:keys [model max-tokens system-prompt tool-choice tools
            temperature top-p top-k stop metadata thinking service-tier container
            cache-strategy cache-ttl cache-tail-skip] :as config} messages tool-schemas]
-  (let [all-tools (merge-tools tools tool-schemas)
+  (let [all-tools (merge-tools tools tool-schemas (strict-opts config))
         max-tokens (or max-tokens 4096)
         params (cond-> {:model model
                         :max_tokens max-tokens
@@ -435,7 +455,7 @@
      [{:role \"user\" :content \"你好\"}]
      [])"
   [config messages tools]
-  (let [tool-schemas (schema/tools->schemas tools)
+  (let [tool-schemas (schema/tools->schemas tools (strict-opts config))
         params (request-body config messages tool-schemas false)
         endpoint (resolve-endpoint config)
         api-url (build-url endpoint)
@@ -471,7 +491,7 @@
    返回：
    最终完整响应"
   [config messages tools on-token]
-  (let [tool-schemas (schema/tools->schemas tools)
+  (let [tool-schemas (schema/tools->schemas tools (strict-opts config))
         params (request-body config messages tool-schemas true)
         endpoint (resolve-endpoint config)
         api-url (build-url endpoint)
@@ -506,7 +526,7 @@
    逐字相同，`:success?` 判定 / `parse-rate-limit` / `response->error` 只有一份
    （docs/async-chat-model-design.md §0 / §5）。"
   [config messages tools]
-  (let [tool-schemas (schema/tools->schemas tools)
+  (let [tool-schemas (schema/tools->schemas tools (strict-opts config))
         params (request-body config messages tool-schemas false)
         endpoint (resolve-endpoint config)
         api-url (build-url endpoint)
@@ -528,7 +548,7 @@
    参数与语义同 `call-anthropic-stream`（含 `:retry` 建链重试与取消），
    只是不阻塞。⚠️ on-token 在传输层 executor 上派发，不是调用线程。"
   [config messages tools on-token]
-  (let [tool-schemas (schema/tools->schemas tools)
+  (let [tool-schemas (schema/tools->schemas tools (strict-opts config))
         params (request-body config messages tool-schemas true)
         endpoint (resolve-endpoint config)
         api-url (build-url endpoint)

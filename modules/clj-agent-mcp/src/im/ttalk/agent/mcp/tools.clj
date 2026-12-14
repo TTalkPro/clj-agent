@@ -78,6 +78,27 @@
          (map #(format "%02x" %))
          (apply str))))
 
+(defn wire-name
+  "MCP 工具名 → 发给模型的合法工具名（`^[a-zA-Z0-9_-]{1,64}$`，OpenAI 与 Anthropic 的交集）：
+   非法字符换 `_`（MCP server 常见 `server.tool`、带 `/`），超 64 截断并加 `_` + 6 位哈希（按原名 SHA-256），空名 ⇒ `tool`。
+
+   与 core 的 `im.ttalk.agent.tool/sanitize-name` **逐字同一算法**（本模块不依赖 core，故抄一份；
+   两边一致由 clj-agent-agui 的 `mcp-test` 钉住）。调用 server 时仍用原名（handler 闭包持有）；
+   同一注册表里清洗后撞名，由 `build-chat-client` 再加哈希改名。"
+  ^String [n]
+  (let [s (str n)]
+    (if (re-matches #"[a-zA-Z0-9_-]{1,64}" s)
+      s
+      (let [c (if (empty? s) "tool" (str/replace s #"[^a-zA-Z0-9_-]" "_"))]
+        (if (> (count c) 64)
+          (let [md (MessageDigest/getInstance "SHA-256")
+                h (->> (.digest md (.getBytes s "UTF-8"))
+                       (take 3)
+                       (map #(format "%02x" (bit-and (long %) 0xff)))
+                       (apply str))]
+            (str (subs c 0 57) "_" h))
+          c)))))
+
 (defn ->inline-tool
   "MCP 工具 → 内联工具 map。
 
@@ -88,7 +109,10 @@
    第三方 schema 再怪也不会误拒合法调用或炸装配期。
 
    描述里追加 `[UI Resource: …]` 与上游一致：这是给**模型**的提示——「这个工具会
-   画出一块界面」，它据此决定要不要再啰嗦一遍结果。"
+   画出一块界面」，它据此决定要不要再啰嗦一遍结果。
+
+   **工具名**：发给模型的 `:name` 是清洗过的 `wire-name`（`a.b/c` → `a_b_c`），`:original-name` 是 server 给的原名，
+   调用 server 时用原名。"
   [c mcp-tool]
   (let [nm (or (get mcp-tool "name") (:name mcp-tool))
         desc (or (get mcp-tool "description") (:description mcp-tool) "")
@@ -96,7 +120,9 @@
                    {:type "object" :properties {}})
         ui (ui-resource-uri mcp-tool)]
     (with-meta
-      {:name nm
+      {:name (wire-name nm)
+       :wire-name (wire-name nm)
+       :original-name nm
        :description (if ui (str desc "\n[UI Resource: " ui "]") desc)
        :parameters schema
        :handler (fn [args _ctx] (result-text (mc/call-tool c nm args)))}
@@ -240,7 +266,9 @@
         schema (or (get mcp-tool "inputSchema") (:inputSchema mcp-tool) {:type "object" :properties {}})
         ui (ui-resource-uri mcp-tool)]
     (with-meta
-      {:name nm
+      {:name (wire-name nm)
+       :wire-name (wire-name nm)
+       :original-name nm
        :description (if ui (str desc "\n[UI Resource: " ui "]") desc)
        :parameters schema
        :handler (fn [args _ctx] (call-through pool k nm mcp-tool args))}
@@ -270,7 +298,7 @@
     (into [] (mapcat (fn [k] (let [e (es k)] (when-not (cooling? pool e) (:tools e))))) (:order pool))))
 
 (defn available-tool-names
-  "现在能用的池内工具名（不触发连接）。"
+  "现在能用的池内工具名（不触发连接；是发给模型的 `wire-name`）。"
   [pool]
   (let [es @(:entries pool)]
     (into #{} (comp (remove #(cooling? pool %)) (mapcat :tools) (map :name)) (vals es))))
@@ -280,7 +308,11 @@
    `flt/tool-availability-filter` 的谓词：`(flt/tool-availability-filter #(mt/available? pool %))`。"
   [pool tool-name]
   (let [es @(:entries pool)
-        owner (some (fn [[_ e]] (when (some #(= tool-name (:name %)) (:tools e)) e)) es)]
+        ;; 认 wire 名，也认 server 给的原名（宿主拿原名来问也答得上）
+        owner (some (fn [[_ e]] (when (some #(or (= tool-name (:name %)) (= tool-name (:original-name %)))
+                                            (:tools e))
+                                  e))
+                    es)]
     (or (nil? owner) (not (cooling? pool owner)))))
 
 (defn pool-status

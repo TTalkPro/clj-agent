@@ -90,9 +90,12 @@
   [{:keys [chat-model tools tool-vars filters settings state-slots eligibility-fn tool-manager]
     :or {tools [] filters [] settings {}}}]
   (let [all-tools (vec (or tool-vars tools))
-        ;; 内联工具：map 且含 :handler fn（由 delegate-tool 等动态构建）
-        inline-tools (filter #(and (map? %) (fn? (:handler %))) all-tools)
         var-tools    (filter var? all-tools)
+        ;; 内联工具：map 且含 :handler fn（由 delegate-tool 等动态构建）。
+        ;; 先过名字与 wire 声明（TS-07 / TS-08）：自己声明的非法名即抛，外来工具撞名加哈希改名
+        inline-tools (registry/prepare-inline-tools
+                       var-tools
+                       (filter #(and (map? %) (fn? (:handler %))) all-tools))
 
         compiled-var-tools (vec (for [v var-tools :when (tool/tool-function? v)]
                                   (tool/get-schema v)))
@@ -196,10 +199,13 @@
                (fn [req]
                  ;; 内联 / MCP 工具：调用前按外来 schema 走同一引擎校验（fail-open，
                  ;; 编译不出 schema 的工具 :args-explainer 为 nil → 不校验、原样放行）
+                 ;; 可选属性给 null ≙ 没给（任意层）：strict 下可选参数改成了可空，模型会给 null，
+                 ;; 外部 server 按原 schema 校验会拒——先去掉再校验、再交给 handler
+                 (let [args (ts/strip-optional-nils (:input-schema tmeta) (or (:args req) {}))]
                  (if-let [lines (when-let [explain (:args-explainer tmeta)]
                                  ;; 参数先归一（字符串键 → keyword、List → vector）再校验：schema 那侧已是 keyword 键
                                  ;; （ts/json-schema->malli）；handler 收到的仍是原参数
-                                 (-> (explain (ts/normalize-args (or (:args req) {})))
+                                 (-> (explain (ts/normalize-args args))
                                      ts/explain->lines
                                      seq))]
                    {:result (str "错误: 参数校验失败（" (count lines) " 处）：\n- "
@@ -208,7 +214,7 @@
                     :error  {:class :semantic
                              :message (clojure.string/join "; " lines)}}
                    (try
-                     (let [raw (inline-handler (:args req) (:context req))
+                     (let [raw (inline-handler args (:context req))
                          [res writes] (if (and (map? raw) (contains? raw :writes))
                                         [(:result raw) (:writes raw)]
                                         [raw nil])]
@@ -222,7 +228,7 @@
                         ;; 别的键（`:subagent-suspended` 靠 `:spawn-id` 找到停着的
                         ;; 那个子 agent）。只留 class/message 的话信息在这里就断了
                         :error  (cond-> {:class class :message message}
-                                  (ex-data t) (assoc :data (ex-data t)))})))))
+                                  (ex-data t) (assoc :data (ex-data t)))}))))))
                (let [tool-var (get (:tool-vars reg) fn-key)]
                  (fn [req]
                    (let [exec (try (tool/invoke tool-var (:args req) (:context req))

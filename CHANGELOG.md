@@ -6,6 +6,35 @@
 
 ### ✨ 新增
 
+- **工具 schema 对齐 provider 文档（TS-05～TS-08，`designs/tool-schema-wire.md`）**：
+  - **provider 感知的 strict**（TS-07）：`deftool` 属性 `{:strict true}`、内联工具 `:strict true`、宿主级
+    provider / 调用选项 `:strict-tools true`（工具上显式 `:strict false` 优先）；缺省全关、行为不变。
+    由 provider 的 wire 层选方言并带 `strict: true`：OpenAI Chat Completions / Responses ⇒ `:openai-strict`，
+    Anthropic 官方端点 ⇒ `:anthropic-strict`；**DeepSeek ⇒ `:openai-strict`，且这一次请求有 strict 工具时改走
+    `https://api.deepseek.com/beta/chat/completions`**（DeepSeek 文档：strict 只在 beta 端点生效；没有 strict 工具的请求照旧，
+    与 beamai 3.1 对齐）；智谱 / MiniMax 等 OpenAI / Anthropic 兼容端点与 DashScope 原生缺省不带（`:strict-dialect` 可由预设或
+    宿主覆盖，`base/defprovider` 新增同名选项与 `:strict-base-url`——strict 只在另一个基础 URL 生效时用）。
+    **变换失败或超上限 ⇒ 该工具按非 strict 原样发 + warn 日志**（新不变量 I-6）；每请求上限：Anthropic strict 工具
+    ≤ 20、可选参数合计 ≤ 24、联合类型合计 ≤ 16（按顺序累计，放不下的降级）；OpenAI 单个 schema 对象嵌套 ≤ 10 层、
+    属性 ≤ 5000、枚举值 ≤ 1000、名字 + 枚举 + const ≤ 120000 字符。OpenAI 线上显式不要 / 被降级的工具发 `strict: false`
+    （Responses 不写 strict 会自己尝试 strict 化）。公共一段在新 ns `im.ttalk.agent.provider.schema.strict`，
+    计划与计数是 core 的纯函数 `tool-dialect/plan-strict` / `schema-stats` / `strict-limits`；
+  - **附加字段**：`:input-examples [map …]`（deftool **加载期**按运行时校验器逐个校验、内联工具装配期校验，不合即抛；
+    只发 Anthropic 官方端点的 `input_examples`）；逃生口 `:wire-extra {:anthropic {…} :openai {…}}` 原样并进对应
+    provider 的工具对象（OpenAI Chat 并进 `function`）；显式 `:strict true` 又带 `allowed_callers` ⇒ 抛；
+  - **新方言 `:anthropic-strict`**（TS-06）：`additionalProperties:false` 铺满（open object 报错）、required 不动、
+    不支持的约束（数值边界、长度、`minItems`/`maxItems` 非 0/1、`not`、`if/then/else`、`dependent*`、`patternProperties`、
+    允许表外的 `format`、带反向引用 / 环视 / `\b` / `{n,m}` m > 100 的 `pattern`）删掉并在该节点 description 后加一行
+    `约束：{"minimum": 1, …}`；`oneOf→anyOf`、`allOf` 合并（类型冲突报错）、`$ref` 展开；递归 / 外部 `$ref`、与
+    `type`/`properties` 同层的 `anyOf`、复合值的 `enum`/`const` 报错。**运行时校验永远按原 schema**——挪进 description
+    的约束照样拒；
+  - **工具名**（TS-08）：规则取两家交集 `^[a-zA-Z0-9_-]{1,64}$`。新公开函数 `tool/valid-name?`、`tool/sanitize-name`
+    （另有 `suggest-name` / `check-name!` / `collision-name` / `name-hash`）。外来工具（MCP / A2A / delegate / fan-out）
+    清洗：非法字符 → `_`、超 64 截断 + 6 位哈希；工具 map 上带 `:wire-name` / `:original-name`，调用外部时仍用原名
+    （MCP `a.b/c` 发给模型叫 `a_b_c`，server 收到 `a.b/c`）；同一注册表内清洗后撞名，`build-chat-client` 给后来的外来工具
+    加哈希改名（自己声明的工具先占名）。新函数 `tool-registry/prepare-inline-tools`、`mcp.tools/wire-name`（与 core
+    逐字同一算法，`clj-agent-agui` 的测试钉住两边一致）；`mcp.tools/available?` 认 wire 名也认原名。
+
 - **工具参数 Schema 1.0 重构（TS-01 / TS-02 落地）**：参数声明成为唯一事实源，
   **单源双投影**——wire 侧仍是手写 JSON Schema（保序、description 不退化），运行时侧由
   新 ns `im.ttalk.agent.tool-schema` 把同一份声明投影成 Malli schema（`docs/tool-schema-design.md`）。
@@ -32,6 +61,28 @@
     不参与校验（I-3），provider 接线按需选用。
 
 ### 🐛 修复
+
+- **`:openai-strict` 把可选参数逼成必填**（TS-05）：required 铺满的同时，原来可选的属性改可空——`type` 并上 `"null"`、
+  `enum` 加 `null`、`const` → `anyOf [{const} {type null}]`、只有 `anyOf` 的加 `{type null}` 分支；OpenAI 不支持的
+  `not`、`if/then/else`、`dependentRequired`/`dependentSchemas`、`patternProperties`、`unevaluated*`、允许表外的 `format`
+  删掉并写进该节点 description（`约束：{…}`），不再原样发出去 400。
+- **方言遍历认 schema 结构**：只进子 schema 的位置（`properties` 的值、`items`、`anyOf` 元素……），名叫 `type` /
+  `properties` 的参数不再被当成关键字（`:openai-strict` / `:gemini` 遇到名叫 `type` 的参数原来抛 ClassCastException）；
+  `enum` 取值、`default` 不再当 schema 遍历。
+- **可选参数给 `null` ≙ 没给（任意层）**：deftool 嵌套对象 / 数组条目里的可选 `null` 在进工具体前去掉（顶层原本就丢）；
+  内联 / MCP 工具调用前按原 schema 去掉可选属性上的 `null`（新函数 `tool-schema/strip-optional-nils`）——strict 下
+  模型会老实给 `null`，MCP server 按原 schema 校验会拒。必需属性上的 `null` 仍然报错。
+- **Anthropic 线把框架键发上 wire**：带 `:input_schema` 的工具原来原样透传，A2A / delegate 工具的 `:timeout`（以及
+  `:serial` / `:retry` …）跟着发了出去；现在去掉框架键再发（宿主手写的 `cache_control` 等 wire 键留着）。
+
+### ⚠️ 行为变化
+
+- `:openai-strict` 的输出变了（可选属性可空、不支持的关键字进 description）——直接调 `tool-dialect/transform` 的宿主
+  请复核；`allOf` 合并遇到类型无交集现在报错（原来右值覆盖）。
+- 手写内联工具（以及 AG-UI 前端工具）名字不合 `^[a-zA-Z0-9_-]{1,64}$` ⇒ `build-chat-client` 抛（带建议名）；
+  deftool 符号名含 `?` `!` `*` `.` 等 ⇒ 宏展开期抛。本仓的测试与示例里没有这种名字。
+- delegate / fan-out / A2A 工具名改为清洗后的名字；两个同名委派工具不再报「工具名重复」，后一个加哈希改名。
+- Anthropic 的 `schema.anthropic/tools->schemas` 对带 `:input_schema` 的工具不再是完全原样透传（去掉框架键）。
 
 - **MCP / 内联工具：带必需参数的一律被拒**（1.0 统一校验首版的回归，2026-12-13 观澜实测）：MCP 的 `inputSchema`
   是字符串键，provider 解析的参数是 keyword 键，桥又「保持键形」⇒ 必需参数全报「缺少必需参数」、handler 从不被调用。

@@ -60,14 +60,14 @@ core 对记忆与循环零感知。
 | `im.ttalk.agent` | **Facade 入口**：常用 API 的统一门面（一行转发，不实现逻辑） |
 | `im.ttalk.agent.chat-client` | `ChatClient` record + `build-chat-client` + 三个 invoke 原语 |
 | `im.ttalk.agent.tool-registry` | 工具声明表：装配期建表/校验 + 运行期查询（8 个） |
-| `im.ttalk.agent.tool` | `deftool` 宏定义 |
+| `im.ttalk.agent.tool` | `deftool` 宏定义；工具名规则 `valid-name?` / `sanitize-name`（`^[a-zA-Z0-9_-]{1,64}$`）；wire 声明校验 `check-wire-attrs!`（`:strict` / `:input-examples` / `:wire-extra`） |
 | `im.ttalk.agent.filter` | Filter 契约、链合成与预编译、`ChatClientRequest`/`Response`、内置 filter、链结果组合子（`fmap`/`fbind`/`fcatch` + `IChainResult`） |
 | `im.ttalk.agent.async` | 异步适配层：`IChainResult` 的 CompletionStage 实现 + 虚拟线程入口 `vthread` + Ring 回调 sink `on-complete` / `join`（给 `react/invoke-async`、`agent/chat-async` 用） |
 | `im.ttalk.agent.context` | Context 状态管理 |
 | `im.ttalk.agent.streaming` | 流式取消令牌 |
 | `im.ttalk.agent.tokens` | token 粗估（压缩 / 截断 / 审阅证据预算共用口径，零依赖） |
 | `im.ttalk.agent.tool-schema` | 参数声明的运行时投影：params→Malli schema 生成器 + 边界强转（`"3"`→`3`）+ explain→人话 formatter + 外来 JSON Schema 的 fail-open 编译桥（MCP/内联工具，见 `docs/tool-schema-design.md` §3 §5） |
-| `im.ttalk.agent.tool-dialect` | wire 方言层（纯函数 JSON→JSON）：`:default` / `:openai-strict`（`additionalProperties:false` 铺满、`required` 全量、`oneOf→anyOf`、`allOf` 合并、`$ref` unravel + 节点/深度加固）/ `:gemini`（type 大写、nullable）；不参与校验（见 `docs/tool-schema-design.md` §4） |
+| `im.ttalk.agent.tool-dialect` | wire 方言层（纯函数 JSON→JSON）：`:default` / `:openai-strict`（`additionalProperties:false` 铺满、`required` 全量且可选改可空、`oneOf→anyOf`、`allOf` 合并、`$ref` unravel、不支持的关键字进 description + 节点/深度加固）/ `:anthropic-strict`（required 不动、不支持的约束进 description）/ `:gemini`（type 大写、nullable）；provider wire 层用的 `plan-strict`（逐工具 strict / 降级）与 `strict-limits`；不参与校验（见 `docs/tool-schema-design.md` §4、`designs/tool-schema-wire.md`） |
 
 **对齐 Spring AI 2.0 Advisor 的内置 filter（各自独立命名空间）**
 
@@ -211,6 +211,7 @@ chat-client 只提供两个原语（均经 filter 洋葱链）；**工具调用�
 ;;         :timeout（毫秒；**开箱即生效**，无需挂 filter。缺省不超时；
 ;;                   优先级：工具声明 > 引擎 {:timeout ms} > 不超时）
 ;;         :args-schema（Malli schema；函数体执行前校验参数，见下）
+;;         :strict（provider 感知的 strict，见下）:input-examples :wire-extra
 ;; 生成的 metadata: :tool/schema :tool/params :tool/sensitive :tool/context
 ;;                  :tool/tags :tool/category :tool/serial :tool/retry
 ;;                  :tool/return-direct :tool/function
@@ -219,6 +220,32 @@ chat-client 只提供两个原语（均经 filter 洋葱链）；**工具调用�
 ;; schema 在**命名空间加载期**构造（不是常量）：AOT 编译会把常量 map 重建
 ;; （>8 键即 PersistentHashMap），参数声明顺序会丢；加载期构造则 eval 与
 ;; AOT（tools.build 的 compile-clj）完全一致。
+```
+
+#### strict、参数示例与工具名（TS-05～TS-08）
+
+```clojure
+(deftool lookup-order
+  "查订单"
+  [[order-id :string "订单号"]
+   [limit :int "条数" :default nil :minimum 1]]
+  {:strict true                                      ;; provider 的 wire 层按自己的方言变换并带 strict: true
+   :input-examples [{:order-id "A1"} {:order-id "B2" :limit 5}]   ;; 加载期按运行时校验器校验；只发 Anthropic
+   :wire-extra {:anthropic {:cache_control {:type "ephemeral"}}}} ;; 原样并进 Anthropic 的工具对象
+  order-id)
+```
+
+- `:strict` 不在注册时决定方言——core 不知道 provider。OpenAI ⇒ `:openai-strict`（可选参数改可空），Anthropic ⇒
+  `:anthropic-strict`（约束挪进 description），不认 strict 的 provider 原样发；宿主也可给 provider / 调用选项
+  `:strict-tools true`。转不了或超上限 ⇒ 该工具按非 strict 发 + warning（见 provider README「strict 工具」）。
+- 可选参数给 `null` ≙ 没给（任意层）：工具体 / 内联 handler 看不到可选属性上的 `null`。
+- **工具名**必须合 `^[a-zA-Z0-9_-]{1,64}$`：deftool 符号名含 `?` `!` `*` `.` 等宏展开期即抛（给建议名，不自动改名）；
+  手写内联工具名不合法 ⇒ `build-chat-client` 抛。外来工具（MCP / A2A / delegate）用 `tool/sanitize-name` 清洗，
+  工具 map 上带 `:wire-name` / `:original-name`，调用外部时用原名；清洗后撞名由 `build-chat-client` 加哈希改名。
+
+```clojure
+(tool/valid-name? "a.b/c")    ;; => false
+(tool/sanitize-name "a.b/c")  ;; => "a_b_c"
 ```
 
 #### `:args-schema`：Malli 参数校验（可选）

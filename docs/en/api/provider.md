@@ -73,3 +73,31 @@ HTTP clients in application code.
 Wire and schema namespaces under `im.ttalk.agent.provider.wire.*` and
 `im.ttalk.agent.provider.schema.*` are implementation details unless you are adding
 a new provider dialect.
+
+## Strict tools
+
+Declare `:strict true` on a tool (a `deftool` option or a key of an inline tool map),
+or pass `:strict-tools true` in the provider / call options — an explicit `:strict false`
+on the tool wins. The provider's wire layer decides the dialect and whether `strict: true`
+is sent:
+
+| Provider | Dialect | Wire |
+|---|---|---|
+| OpenAI Chat Completions | `:openai-strict` | `function.strict: true` |
+| OpenAI Responses | `:openai-strict` | flat `strict: true` |
+| Anthropic (official endpoint) | `:anthropic-strict` | `strict: true`, `input_examples` |
+| Other compatible endpoints (Zhipu / DeepSeek / MiniMax / DashScope …) | — | unchanged |
+
+`:strict-dialect` (provider preset or host option) overrides the dialect; `:strict-base-url`
+is used when strict only applies to a different base URL. A tool that cannot be transformed,
+or that exceeds the per-request limits (Anthropic: 20 strict tools / 24 optional parameters /
+16 union types; OpenAI: 10 nesting levels / 5000 properties / 1000 enum values /
+120000 characters), is sent non-strict with a warning — semantics are never silently changed.
+
+Runtime validation always uses the **original** schema: constraints that the dialect moved
+into the description are still enforced, and an optional argument given as `null` (at any
+depth) is treated as absent.
+
+`:input-examples [map …]` are validated at load time (deftool) or at `build-chat-client`
+(inline tools) and sent only to Anthropic. `:wire-extra {:anthropic {…} :openai {…}}` is
+merged verbatim into that provider's tool object.

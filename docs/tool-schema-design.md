@@ -183,8 +183,13 @@
 | profile | 目标 | 变换 |
 |---|---|---|
 | `:default` | 类 Claude 宽方言（现状） | 不变 |
-| `:openai-strict` | OpenAI strict mode | `additionalProperties:false` 铺满；`required` = 全部键；`oneOf → anyOf`；单项 `allOf` 就地合并；`$ref` unravel；**open object 直接报错**（不能静默改语义） |
+| `:openai-strict` | OpenAI strict mode | `additionalProperties:false` 铺满；`required` = 全部键，**原来可选的属性改可空**（`type` 并 `"null"`、`enum` 加 `null`、`const`/`anyOf` 加 null 分支，TS-05）；`oneOf → anyOf`；`allOf` 就地合并；`$ref` unravel；不支持的关键字进 description；**open object 直接报错**（不能静默改语义） |
+| `:anthropic-strict` | Anthropic strict tool use（TS-06） | `additionalProperties:false` 铺满、required 不动；不支持的约束（数值边界 / 长度 / `format` / 复杂 `pattern` …）删掉、写进 description（`约束：{…}`），**运行时仍按原 schema 校验** |
 | `:gemini` | Gemini functionDeclarations | `type` 大写；`nullable: true` 取代 `type:[x,null]` |
+
+> 2026-12-14（TS-05～TS-08）：方言由 **provider 的 wire 层**选（OpenAI ⇒ `:openai-strict`、Anthropic ⇒ `:anthropic-strict`，
+> 工具 / 宿主声明 `:strict` / `:strict-tools`），变换失败或超上限 ⇒ 该工具按非 strict 发 + warning（I-6）。
+> 详见 [`designs/tool-schema-wire.md`](../designs/tool-schema-wire.md)。
 
 ### 4.2 加固清单（照抄 OpenAI 的 `ensure_strict_json_schema`）
 
@@ -316,4 +321,4 @@ JSON Schema → Malli 的桥**只做编译，不做校验**：
 | [`TS-02`](../tasks/TS-02.md) | 默认路径切到 Malli 单引擎 + 差分测试 + `tool-args` 退役 | ✅ 已完成 |
 | [`TS-03`](../tasks/TS-03.md) | dialect 模块（`:default`/`:openai-strict`/`:gemini`）+ 加固清单 | ✅ 已完成 |
 | [`TS-04`](../tasks/TS-04.md) | fail-open 桥 + 内联/MCP 工具校验挂点 | ✅ 已完成 |
-
+| [`TS-05`](../tasks/TS-05.md)～[`TS-08`](../tasks/TS-08.md) | 对齐 provider 文档：provider 感知的 strict、`:anthropic-strict`、`:openai-strict` 补全、工具名（见 [`designs/tool-schema-wire.md`](../designs/tool-schema-wire.md)） | ✅ 已完成 |

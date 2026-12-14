@@ -4,7 +4,25 @@
 
 ---
 
-# 【当前轮】MCP 服务端推送 + 服务端拆模块（0.10，2026-12-09）
+# 【当前轮】工具 schema 对齐 provider 文档：provider 感知的 strict、Anthropic 方言、工具名（2026-12-14）
+
+> 起因：对照 Anthropic structured outputs / define tools 与 OpenAI function calling 文档审查 1.0 工具 schema——
+> strict 开不了（方言没接 provider）、`:openai-strict` 把可选参数逼成必填、没有 Anthropic 方言、工具名不查。
+> 账：[feedbacks/2026-12-14-tool-schema-vs-provider-docs.md](feedbacks/2026-12-14-tool-schema-vs-provider-docs.md)。
+> 设计：[designs/tool-schema-wire.md](designs/tool-schema-wire.md)。同一套决定在 beamai 同步做。
+> 状态：**✅ 4 项全部完成**（2026-12-14）。编号续 `TS`。
+> 门禁：`bb test` + `bb check-docs` + `clojure -M:test:copilotkit --focus :examples`。
+
+| # | 任务 | 状态 |
+|---|---|---|
+| [TS-05](tasks/TS-05.md) | `:openai-strict` 补全：可选改可空（含 enum / const）+ 清理不支持的关键字 | ✅ |
+| [TS-06](tasks/TS-06.md) | 新方言 `:anthropic-strict`（约束挪进 description，运行时仍按原 schema） | ✅ |
+| [TS-07](tasks/TS-07.md) | provider 感知的 strict（`:strict` / `:strict-tools`）+ 每请求上限降级 + `:input-examples` / `:wire-extra` | ✅ |
+| [TS-08](tasks/TS-08.md) | 工具名校验（注册期报错）+ 外来工具名清洗映射 | ✅ |
+
+---
+
+# 【上一轮】MCP 服务端推送 + 服务端拆模块（0.10，2026-12-09）
 
 > 起因：coxswain 对外提供 MCP，只用了 clj-agent-mcp 的 `handle-message` / `check-headers`，HTTP 端点、推送流、`ping`、
 > 工具出错处理都是它自己补的；用户定先把缺口补进 clj-agent，之后 coxswain 改用 clj-agent 的 MCP HTTP 端点 + 守卫 + Jetty。
@@ -25,7 +43,7 @@
 
 ---
 
-# 【上一轮】借鉴 Spring AI 2.1 / Spring AI Agent 0.8（2026-12-06）
+# 【更早】借鉴 Spring AI 2.1 / Spring AI Agent 0.8（2026-12-06）
 
 > 起因：Spring AI 2.1.0 GA（2026-11-20）与孵化中的 Spring AI Agent 0.8.0（2026-12-03）。逐项对照后
 > 只做 clj-agent 缺的或 Spring 设计明显更好的；已有的（工具确认、扩展模型、迭代预算）与不适合的
@@ -46,7 +64,7 @@
 
 ---
 
-# 【上上轮】A2A 1.0：新模块 clj-agent-a2a（2026-12-03）
+# 【更早】A2A 1.0：新模块 clj-agent-a2a（2026-12-03）
 
 > 起因：用户要求 A2A 能力进 clj-agent（原在 Keelson 的 `clj-a2a`，不带 Keelson 的依赖与约定），
 > HTTP 服务端 / 客户端照 MCP 走 adapter，存储与执行器同样走 adapter。2026-06-03 删掉的旧 `clj-agent-a2a`

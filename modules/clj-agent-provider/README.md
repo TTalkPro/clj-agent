@@ -116,8 +116,9 @@ Anthropic Messages（`anthropic`）与 OpenAI Responses（`openai-responses`）�
 | `im.ttalk.agent.provider.common.rate-limit` | 统一限流快照：OpenAI `x-ratelimit-*` 与 `anthropic-ratelimit-*` 折成同一形状，挂到响应 `:rate-limit`（辅助层） |
 | `im.ttalk.agent.provider.common.thinking` | thinking 档位统一：`:thinking-effort` / `:thinking-enabled` 按各家风格生成 wire，显式 `:thinking` 优先（辅助层） |
 | `im.ttalk.agent.provider.anthropic-server-tools` | Anthropic 服务端工具块（web_search / code_execution）的可读视图 `describe`，不进历史 |
-| `im.ttalk.agent.provider.schema.openai` | OpenAI Schema 转换 |
-| `im.ttalk.agent.provider.schema.anthropic` | Anthropic Schema 转换 |
+| `im.ttalk.agent.provider.schema.openai` | OpenAI Schema 转换（2-arity 带 strict 选项：`:openai-strict` + `function.strict`） |
+| `im.ttalk.agent.provider.schema.anthropic` | Anthropic Schema 转换（2-arity 带 strict 选项：`:anthropic-strict` + `strict`、`input_examples`；框架键不上 wire） |
+| `im.ttalk.agent.provider.schema.strict` | provider 感知的 strict 公共一段：选项解析 `opts`（`:strict-dialect` / `:strict-tools`）、`plan`（逐工具 strict / 降级 + warn）、框架键剥离（辅助层） |
 | `im.ttalk.agent.provider.stream.openai` | OpenAI 流式处理 |
 | `im.ttalk.agent.provider.stream.openai-responses` | OpenAI Responses 流式处理 |
 | `im.ttalk.agent.provider.stream.anthropic` | Anthropic 流式处理 |
@@ -432,6 +433,37 @@ Responses 端点也接受 Chat 风格 `:response-format`，provider 会转换成
 ```
 
 
+### strict 工具（provider 感知，TS-07）
+
+工具上声明 `:strict true`（`deftool` 选项或内联工具 map 的键），或在 provider / 调用选项上给
+`:strict-tools true`（对所有工具开；工具上显式 `:strict false` 优先）。**哪种方言、带不带 `strict: true`
+由 provider 的 wire 层定**（`designs/tool-schema-wire.md`）：
+
+| provider | 方言 | 发什么 |
+|---|---|---|
+| OpenAI（Chat Completions，预设 `:strict-dialect :openai-strict`） | `:openai-strict` | `function.strict: true`；可选参数改可空 |
+| OpenAI Responses（缺省 `:openai-strict`） | `:openai-strict` | 扁平工具 `strict: true` |
+| Anthropic 官方端点（provider 名 `:anthropic`） | `:anthropic-strict` | `strict: true`；约束挪进 description；`input_examples` |
+| 智谱 / DeepSeek / MiniMax / DashScope / 其余兼容端点 | 无 | 原 schema、不带 strict |
+
+```clojure
+(require '[im.ttalk.agent.provider.openai :as openai]
+         '[im.ttalk.agent.provider.anthropic :as anthropic])
+
+;; 宿主级：所有工具 strict
+(openai/create-provider {:api-key "sk-..." :strict-tools true})
+;; 自建网关确认认 strict：覆盖预设方言（:strict-dialect nil = 关掉）
+(anthropic/create-provider {:api-key "..." :provider-name :my-gw :strict-dialect :anthropic-strict
+                            :input-examples? true})
+```
+
+- **变换失败 / 超上限 ⇒ 该工具按非 strict 原样发 + 一条 warn 日志**（I-6，不静默改语义）。上限：Anthropic 每请求
+  strict 工具 ≤ 20、可选参数合计 ≤ 24、联合类型合计 ≤ 16（按顺序累计）；OpenAI 单个 schema 对象嵌套 ≤ 10 层、
+  属性 ≤ 5000、枚举值 ≤ 1000、名字 + 枚举 + const ≤ 120000 字符。OpenAI 线上显式不要 / 被降级的工具发 `strict: false`
+  （Responses 不写 strict 会自己尝试 strict 化）。
+- 运行时校验永远按**原** schema（方言挪进 description 的约束照样拒）；可选参数给 `null` 视同没给。
+- `:wire-extra {:anthropic {…} :openai {…}}` 原样并进对应 provider 的工具对象（OpenAI Chat 并进 `function`）。
+
 ### 缓存控制（Anthropic prompt caching）
 
 策略驱动，自动按渲染顺序 tools→system→messages 注入 `cache_control`（≤4 断点）：
@@ -659,6 +691,12 @@ OpenAI, Anthropic, Zhipu, DeepSeek, MiniMax, DashScope (Alibaba), Gemini, Mistra
 - `factory/create-provider-auto` - Smart config resolution
 - `chat-model/create-chat-model` - Create ChatClient-compatible ChatModel
 - `registry/register-provider!` - Register custom providers
+
+Strict tools are provider-aware: declare `:strict true` on a tool (or `:strict-tools true` on the
+provider / call options) and the wire layer picks the dialect — OpenAI Chat / Responses ⇒ `:openai-strict`
++ `strict: true`, Anthropic ⇒ `:anthropic-strict` + `strict: true` (+ `input_examples`), other compatible
+endpoints ⇒ unchanged. A tool that cannot be transformed or exceeds the per-request limits is sent
+non-strict with a warning (`im.ttalk.agent.provider.schema.strict`).
 
 Providers accept `:http-transport` as the cross-implementation HTTP plugin boundary;
 the legacy `:client` remains JDK-only and deprecated.

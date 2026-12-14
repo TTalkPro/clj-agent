@@ -134,11 +134,11 @@
   (cond
     (and (map? tool) (= "function" (:type tool)) (map? (:function tool)))
     (let [f (:function tool)]
-      (cond-> {:type "function"
-               :name (:name f)
-               :parameters (or (:parameters f) {:type "object" :properties {}})}
-        (:description f) (assoc :description (:description f))
-        (contains? f :strict) (assoc :strict (:strict f))))
+      ;; function 对象里的其余键（strict、:wire-extra {:openai …} 并进来的宿主字段）原样搬到扁平工具上
+      (cond-> (merge {:type "function"}
+                     (dissoc f :description :parameters)
+                     {:parameters (or (:parameters f) {:type "object" :properties {}})})
+        (:description f) (assoc :description (:description f))))
 
     (map? tool) tool
     :else (tool->wire (schema/tool->schema tool))))

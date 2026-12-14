@@ -221,6 +221,37 @@
     (or (sequential? x) (instance? java.util.List x)) (mapv normalize-args x)
     :else x))
 
+(defn strip-optional-nils
+  "按 JSON Schema 去掉**可选**属性上的 `nil`（任意层：嵌套对象、数组条目里的对象）。
+
+   模型给可选参数 `null` ≙ 没给（designs/tool-schema-wire.md §2）：strict 方言把可选属性改成了可空，
+   模型会老实地给 `null`——工具体 / MCP server 不该看到这些 `null`（server 自己按原 schema 校验，`null` 会被拒）。
+   必需属性上的 `nil`、schema 没声明的键都原样留着（前者交给校验报错，后者是「未知键保留」）。
+   键形不改（string / keyword 键都认）。schema 不是对象 ⇒ 原样返回。"
+  [schema x]
+  (cond
+    (and (map? x) (map? schema) (map? (frag-get schema :properties)))
+    (let [props (frag-get schema :properties)
+          req (let [r (frag-get schema :required)] (set (map key-str (if (sequential? r) r []))))
+          prop (fn [k] (if-let [e (find props k)]
+                         (val e)
+                         (get props (if (keyword? k) (key-str k) (keyword (str k))))))]
+      (reduce-kv (fn [acc k v]
+                   (let [ps (prop k)]
+                     (cond
+                       (nil? ps) acc
+                       (nil? v) (if (contains? req (key-str k)) acc (dissoc acc k))
+                       :else (let [v' (strip-optional-nils ps v)]
+                               (if (identical? v v') acc (assoc acc k v'))))))
+                 x
+                 x))
+
+    (and (vector? x) (map? schema) (map? (frag-get schema :items)))
+    (let [items (frag-get schema :items)]
+      (mapv #(strip-optional-nils items %) x))
+
+    :else x))
+
 (defn- object-schema
   "对象片段 → `[:map …]` schema。
 

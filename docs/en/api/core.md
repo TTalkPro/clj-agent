@@ -159,15 +159,47 @@ validation** (pure JSON → JSON):
 
 (dialect/transform {:type "object" :properties {:city {:type "string"}}}
                    :openai-strict)
-;; => {:type "object", :properties {:city {:type "string"}},
+;; => {:type "object", :properties {:city {:type ["string" "null"]}},
 ;;     :required ["city"], :additionalProperties false}
 ```
 
 | Profile | Transform |
 |---|---|
 | `:default` | Identity (Claude-like wide dialect) |
-| `:openai-strict` | `additionalProperties:false` everywhere, `required` = all keys, `oneOf → anyOf`, `allOf` merged in place, local `$ref` unraveled |
+| `:openai-strict` | `additionalProperties:false` everywhere, `required` = all keys and **formerly optional properties become nullable** (`type` gains `"null"`, `enum` gains `null`, `const` → `anyOf [{const} {type null}]`, `anyOf` gains a null branch), `oneOf → anyOf`, `allOf` merged in place, local `$ref` unraveled; unsupported keywords (`not`, `if/then/else`, `dependent*`, `patternProperties`, `unevaluated*`, `format` outside the allow-list) are moved into the node's description as a `约束：{…}` line |
+| `:anthropic-strict` | `additionalProperties:false` everywhere, `required` untouched; unsupported constraints (numeric bounds, lengths, `minItems`/`maxItems` other than 0/1, `format` outside the allow-list, `pattern` with backreferences / lookaround / `\b` / `{n,m}` with m > 100, `not`, …) moved into the description; recursive / external `$ref`, `anyOf` next to `type`/`properties`, compound `enum`/`const` → error |
 | `:gemini` | Uppercase `type`, `[x "null"]` → `nullable: true` |
+
+Runtime validation always uses the **original** schema — constraints moved into the description are
+still enforced, and an optional argument given as `null` (at any depth) is treated as absent.
+
+#### Provider-aware strict, examples and extra wire fields
+
+Declare `{:strict true}` on a `deftool` (or `:strict true` on an inline tool map), or pass
+`:strict-tools true` in the provider / call options. The provider's wire layer picks the dialect:
+OpenAI Chat Completions / Responses ⇒ `:openai-strict` + `strict: true`, Anthropic ⇒ `:anthropic-strict`
++ `strict: true`, providers without strict support ⇒ unchanged. `dialect/plan-strict` decides per tool;
+a transform failure or a per-request limit overflow (`dialect/strict-limits`) sends that tool
+non-strict with a warning (invariant I-6).
+
+`:input-examples [map …]` are validated against the runtime validator at load time (deftool) or at
+`build-chat-client` (inline tools) and sent only to Anthropic as `input_examples`.
+`:wire-extra {:anthropic {…} :openai {…}}` is merged verbatim into that provider's tool object.
+
+#### Tool names
+
+Names must match `^[a-zA-Z0-9_-]{1,64}$` (the intersection of OpenAI and Anthropic). A `deftool`
+symbol with `?`, `!`, `*`, `.` … throws at macro-expansion time with a suggested name; a hand-written
+inline tool with an invalid name makes `build-chat-client` throw. External tools (MCP / A2A /
+delegate) are sanitized with `tool/sanitize-name` (invalid chars → `_`, over 64 → truncated plus a
+6-hex hash); the map carries `:wire-name` / `:original-name` and calls still use the original name.
+Collisions after sanitizing get a hash suffix at `build-chat-client`.
+
+```clojure
+(require '[im.ttalk.agent.tool :as tool])
+(tool/valid-name? "a.b/c")   ;; => false
+(tool/sanitize-name "a.b/c") ;; => "a_b_c"
+```
 
 Hardening (mirrors OpenAI's `strict_schema.py`): node budget 100000 / depth limit
 100, recursive or external `$ref` → error, **open object → error** (an explicit

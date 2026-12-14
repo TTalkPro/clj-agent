@@ -18,7 +18,8 @@
 
    ;; 批量转换
    (schema/tools->schemas tools)"
-  (:require [im.ttalk.agent.provider.common.memo :as memo]))
+  (:require [im.ttalk.agent.provider.common.memo :as memo]
+            [im.ttalk.agent.provider.schema.strict :as strict]))
 
 (set! *warn-on-reflection* true)
 
@@ -49,6 +50,27 @@
    :description description
    :input_schema (or parameters {:type "object" :properties {}})})
 
+(defn- framework-tool->wire
+  "框架形状的工具（无 `:type`）→ Anthropic wire 工具。
+
+   - 带 `:input_schema` 的：去掉框架键（`:timeout` `:serial` … `:strict` `:input-examples` `:wire-extra`）后透传，
+     宿主手写的 wire 键（`cache_control` 一类）留着；
+   - 只有 `:parameters` 的：转成 `{:name :description :input_schema}`；
+   - strict 的带 `strict: true` 与变换后的 schema；`:input-examples` 在 `examples?` 时发成 `input_examples`；
+     `:wire-extra {:anthropic {…}}` 最后并进去（宿主显式写的优先）。"
+  [{:keys [tool strict? schema]} examples?]
+  (let [extra (get-in tool [:wire-extra :anthropic])
+        examples (:input-examples tool)
+        base (if (contains? tool :input_schema)
+               (-> (strict/strip-framework-keys tool)
+                   (dissoc :parameters)
+                   (update :name strict/tool-name))
+               (tool->schema tool))]
+    (cond-> (assoc base :input_schema schema)
+      strict? (assoc :strict true)
+      (and examples? (seq examples)) (assoc :input_examples (vec examples))
+      (map? extra) (merge extra))))
+
 (defn schema->tool
   "将 Anthropic schema 转换为工具定义
 
@@ -74,26 +96,39 @@
        (or (contains? tool :type)
            (contains? tool :input_schema))))
 
+(defn- plan->wire
+  [tools strict-opts]
+  (mapv (fn [{:keys [wire?] :as e}]
+          (if wire? (:tool e) (framework-tool->wire e (:input-examples? strict-opts true))))
+        (strict/plan tools strict-opts)))
+
 (def ^:private convert-tools
   (memo/bounded
-    (fn [tools] (mapv (fn [t] (if (wire-tool? t) t (tool->schema t))) tools))
+    (fn [[tools strict-opts]] (plan->wire tools strict-opts))
     32))
 
 (defn tools->schemas
   "批量转换工具定义为 Anthropic schemas
 
    - 简单定义 {:name :description :parameters} -> 转为 input_schema 格式
-   - 已是 wire 格式（带 :type 的服务端工具、或已带 :input_schema）-> 原样透传
+   - 带 :type 的服务端工具 -> 原样透传
+   - 已带 :input_schema 的定义 -> 去掉框架键（`:timeout` `:serial` `:strict` … 不上 wire）后透传
 
    参数：
    - tools: 工具定义列表
+   - strict-opts（可选）：`{:dialect :anthropic-strict | nil :strict-tools bool :input-examples? bool}`
+     （见 `schema.strict/opts`）——要 strict 的工具按 `:anthropic-strict` 变换并带 `strict: true`，
+     每请求上限（20 个工具 / 24 个可选参数 / 16 个联合类型）按顺序累计，超出的降级为非 strict + warn；
+     `:input-examples?`（缺省 true）决定发不发 `input_examples`。不给 = 一律不 strict、发 `input_examples`
 
-   转换结果按 tools 列表有界缓存（同 schema.openai：ReAct 循环每轮免重转）。
+   转换结果按 tools 列表（与 strict-opts）有界缓存（同 schema.openai：ReAct 循环每轮免重转）。
 
    返回：
    Anthropic schema 列表"
-  [tools]
-  (convert-tools tools))
+  ([tools]
+   (tools->schemas tools {:dialect nil}))
+  ([tools strict-opts]
+   (convert-tools [(vec tools) strict-opts])))
 
 (defn schemas->tools
   "批量转换 Anthropic schemas 为工具定义

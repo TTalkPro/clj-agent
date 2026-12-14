@@ -24,6 +24,7 @@
             [im.ttalk.agent.model.message :as msg]
             [im.ttalk.agent.parallel :as par]
             [im.ttalk.agent.subagent.manager :as mgr]
+            [im.ttalk.agent.tool :as tool]
             [clojure.string]))
 
 (set! *warn-on-reflection* true)
@@ -195,7 +196,8 @@
         seed-fn     (or (:seed-fn config) (constantly ""))
         result-fn   (or (:result-fn config) :text)
         timeout     (or (:timeout config) 60000)]
-    {:name        (:name config)
+    {:name        (tool/sanitize-name (:name config))  ;; 外来名：清洗（TS-08），原名记在 :original-name
+     :original-name (:name config)
      :description (or (:description config)
                       "将子任务委派给独立子 Agent 执行。")
      :timeout     timeout  ;; R6: 写进 inline map → 工具声明恒优先，引擎缺省砍不掉它
@@ -283,7 +285,8 @@
         seed-fn     (or (:seed-fn config) (constantly ""))
         result-fn   (or (:result-fn config) :text)
         timeout     (or (:timeout config) 60000)]
-    {:name        (:name config)
+    {:name        (tool/sanitize-name (:name config))  ;; 外来名：清洗（TS-08），原名记在 :original-name
+     :original-name (:name config)
      :description (or (:description config)
                       "将多个子任务并发委派给独立子 Agent，汇总所有结果。")
      :timeout     timeout  ;; R6: 同 delegate-tool

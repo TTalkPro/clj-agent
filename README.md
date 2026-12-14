@@ -440,6 +440,11 @@ SimpleAgent 配置 `:on-pause` 即启用 pause/resume：遇到标记为 `:sensit
    :context true      ;; 可选：读取 Context（函数签名多一个只读 ctx 参数）
    :serial true       ;; 可选：副作用工具——同批含 serial 工具时整批退化为按序执行
    :retry true        ;; 可选：幂等工具 opt-in——:transient 类失败自动指数退避重试
+   :strict true      ;; 可选：provider 感知的 strict——由 provider 的 wire 层按自己的方言变换
+                      ;;（OpenAI ⇒ :openai-strict，Anthropic ⇒ :anthropic-strict）并带 strict: true；
+                      ;; 不认 strict 的 provider 原样发。转不了 / 超上限 ⇒ 该工具按非 strict 发 + warning
+   :input-examples [{:city "北京"}] ;; 可选：参数示例——加载期按运行时校验器校验；只发 Anthropic 官方端点
+   :wire-extra {:anthropic {:cache_control {:type "ephemeral"}}} ;; 可选：原样并进对应 provider 的工具对象
    :timeout 5000}     ;; 可选：超时毫秒——**开箱即生效**，无需挂任何 filter。
                       ;; 缺省不超时；优先级：本声明 > 引擎 {:timeout ms} > 不超时。
                       ;; 语义是「放弃等待」而非「终止执行」，故声明 :retry 须幂等
@@ -470,6 +475,11 @@ SimpleAgent 配置 `:on-pause` 即启用 pause/resume：遇到标记为 `:sensit
 ;; 当场抛 {:duplicates [...]}——同名的两份 schema 都会发给 LLM，而 handler 只留得下
 ;; 一个，「模型看到的」与「实际执行的」就此对不上且无运行期症状。要替换某个工具，
 ;; 请在传 :tools 之前处理自己的列表。:timeout/:retry 的非法值同样装配期即拒。
+
+;; 工具名还必须合 ^[a-zA-Z0-9_-]{1,64}$（OpenAI 与 Anthropic 的交集）：deftool 符号名含
+;; ? ! * . 等宏展开期即抛（给建议名，不自动改名）；手写内联工具名不合法 ⇒
+;; build-chat-client 抛。外来工具（MCP / A2A / delegate）由框架清洗（非法字符 → _、
+;; 超 64 截断 + 6 位哈希），工具 map 上带 :wire-name / :original-name，调用外部时仍用原名。
 ```
 
 ### ChatClient API

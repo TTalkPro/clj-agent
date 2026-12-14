@@ -75,6 +75,54 @@
                            "——同一个 chat-client 内工具名必须唯一（var 与内联工具共用一个命名空间）")
                       {:duplicates dups})))))
 
+(defn- external-tool?
+  "外来工具（MCP / A2A / delegate 动态生成）：带 `:original-name`——名字已由 `tool/sanitize-name` 清洗过，
+   发给模型的是清洗后的 `:name`，调用外部时用原名（工具闭包自己持有）。"
+  [t]
+  (contains? t :original-name))
+
+(defn- inline-validator
+  "内联工具的参数校验（`:input-examples` 用）：外来 schema 经 fail-open 桥编译；编译不了 ⇒ 不校验。"
+  [t]
+  (if-let [explain (some-> (or (:input_schema t) (:parameters t)) ts/json-schema->malli m/explainer)]
+    (fn [example] (seq (ts/explain->lines (explain (ts/normalize-args example)))))
+    (constantly nil)))
+
+(defn prepare-inline-tools
+  "装配期（`build-chat-client`）先过一遍内联工具的**名字与 wire 声明**，返回改好名的内联工具（顺序不变）：
+
+   - 自己声明的工具（var 工具、手写内联 map）名字不合 `^[a-zA-Z0-9_-]{1,64}$` ⇒ **抛**（带建议名，不自动改名）；
+   - 外来工具（带 `:original-name`）名字再过一遍 `tool/sanitize-name`（幂等）；清洗后与**已占用**的名字撞了
+     ⇒ 加哈希改名（`:name` / `:wire-name` 一起改，`:original-name` 不动）——自己声明的工具先占名，外来的让；
+   - 内联工具的 `:strict` / `:wire-extra` / `:input-examples` 校验（例子按外来 schema 的 fail-open 桥校验）。
+
+   自己声明的工具之间重名不在这里处理——那是 `validate-unique-tool-names!` 的「重名即抛」。"
+  [var-tools inline-tools]
+  (doseq [v var-tools :when (tool/tool-function? v)]
+    (tool/check-name! (str "工具 " v) (:name (tool/get-schema v))))
+  (doseq [t inline-tools :when (not (external-tool? t))]
+    (tool/check-name! "内联工具" (:name t)))
+  (doseq [t inline-tools]
+    (tool/check-wire-attrs! (str "内联工具 " (:name t)) t (inline-validator t)))
+  ;; 占用表按注册表的键（keyword）比——与 validate-unique-tool-names! / tool-key 同一种归一
+  (let [k-of (fn [n] (if (keyword? n) n (keyword (str n))))
+        own (into #{} (concat (for [v var-tools :when (tool/tool-function? v)]
+                                (k-of (:name (tool/get-schema v))))
+                              (for [t inline-tools :when (not (external-tool? t))]
+                                (k-of (:name t)))))]
+    (first
+      (reduce (fn [[acc taken] t]
+                (if-not (external-tool? t)
+                  [(conj acc t) taken]
+                  (let [base (tool/sanitize-name (:name t))
+                        nm (loop [nm base attempt 0]
+                             (if (contains? taken (k-of nm))
+                               (recur (tool/collision-name base (:original-name t) attempt) (inc attempt))
+                               nm))]
+                    [(conj acc (assoc t :name nm :wire-name nm)) (conj taken (k-of nm))])))
+              [[] own]
+              inline-tools))))
+
 (defn- build-func-def
   "构建 ToolRequest 的 :function 信息（供 tool filter 读取）。装配期调用，
    结果存进 `ToolMeta` 的 `:func-def`——运行期不再重建。
@@ -99,7 +147,7 @@
 ;; (查 inline-meta))`——同一段双分支手抄四遍。`:timeout` 就是在这种重复里漏掉
 ;; inline 分支、对内联工具静默失效的（见 build-func-def docstring）。现在两个
 ;; 来源在**装配期**汇成一张表，运行期只有一条路径。
-(defrecord ToolMeta [func-def serial retry timeout return-direct args-explainer])
+(defrecord ToolMeta [func-def serial retry timeout return-direct args-explainer input-schema])
 
 (def ^:private default-retry-policy
   {:max-retries 2 :initial-delay-ms 200})
@@ -119,6 +167,8 @@
               (tool/timeout-spec v)
               (tool/return-direct-tool? v)
               ;; var 工具的校验在 tool/invoke 内做（强转 + Malli），这里不重复
+              nil
+              ;; 去可选 null 也在 tool/invoke 内做
               nil))
 
 (defn- inline-tool-meta
@@ -134,7 +184,9 @@
               ;; ——第三方 schema 再怪也不该炸 build-chat-client
               (some-> (or (:input_schema t) (:parameters t))
                       ts/json-schema->malli
-                      m/explainer)))
+                      m/explainer)
+              ;; 原 schema：调用前去掉可选属性上的 null（任意层，见 ts/strip-optional-nils）
+              (or (:input_schema t) (:parameters t))))
 
 ;;; ============================================================
 ;;; 装配期：建表

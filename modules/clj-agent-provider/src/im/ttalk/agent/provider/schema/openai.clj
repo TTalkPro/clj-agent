@@ -14,7 +14,8 @@
 
    ;; 批量转换
    (schema/tools->schemas tools)"
-  (:require [im.ttalk.agent.provider.common.memo :as memo]))
+  (:require [im.ttalk.agent.provider.common.memo :as memo]
+            [im.ttalk.agent.provider.schema.strict :as strict]))
 
 (set! *warn-on-reflection* true)
 
@@ -46,11 +47,26 @@
                   :description \"执行数学计算\"
                   :parameters {:type \"object\"
                                :properties {:expr {:type \"string\"}}}})"
-  [{:keys [name description parameters input_schema]}]
+  [{:keys [name description parameters input_schema wire-extra]}]
   {:type "function"
-   :function {:name (if (keyword? name) (clojure.core/name name) name)
-              :description description
-              :parameters (or parameters input_schema {:type "object" :properties {}})}})
+   ;; :wire-extra {:openai {…}} 原样并进 function 对象（宿主的逃生口，designs/tool-schema-wire.md §1）
+   :function (merge {:name (if (keyword? name) (clojure.core/name name) name)
+                     :description description
+                     :parameters (or parameters input_schema {:type "object" :properties {}})}
+                    (when (map? (:openai wire-extra)) (:openai wire-extra)))})
+
+(defn- planned->schema
+  "`strict/plan` 的一项 → OpenAI function 工具：strict 的带 `strict: true` 与变换后的 schema。"
+  [{:keys [tool wire? strict? opt-out? schema]}]
+  (if wire?
+    tool
+    (let [t (tool->schema (assoc tool :parameters schema))]
+      (cond
+        ;; strict 放在 wire-extra 之前：宿主显式写了 :openai {:strict …} 仍以它为准
+        strict? (update t :function #(merge {:strict true} %))
+        ;; 显式不要 / 被降级：明说 false（Responses 不写 strict 会自己尝试 strict 化）
+        opt-out? (update t :function #(merge {:strict false} %))
+        :else t))))
 
 (defn schema->tool
   "将 OpenAI function schema 转换为工具定义
@@ -81,6 +97,11 @@
     (fn [tools] (mapv (fn [t] (if (wire-tool? t) t (tool->schema t))) tools))
     32))
 
+(def ^:private convert-tools-strict
+  (memo/bounded
+    (fn [[tools strict-opts]] (mapv planned->schema (strict/plan tools strict-opts)))
+    32))
+
 (defn tools->schemas
   "批量转换工具定义为 OpenAI schemas
 
@@ -90,14 +111,21 @@
 
    参数：
    - tools: 工具定义列表
+   - strict-opts（可选）：`{:dialect :openai-strict | nil :strict-tools bool}`（见 `schema.strict/opts`）——
+     要 strict 的工具按 `:openai-strict` 变换并带 `function.strict: true`；变换失败 / 超上限的按非 strict 发 + warn。
+     不给 = 一律不 strict（不认 strict 的 provider 走这个）
 
-   转换结果按 tools 列表有界缓存：chat-client 常驻的工具列表在 ReAct 循环
+   转换结果按 tools 列表（与 strict-opts）有界缓存：chat-client 常驻的工具列表在 ReAct 循环
    每轮 LLM 调用时重复转换，缓存后同一列表只转一次。
 
    返回：
    OpenAI schema 列表"
-  [tools]
-  (convert-tools tools))
+  ([tools]
+   (convert-tools tools))
+  ([tools strict-opts]
+   (if (:dialect strict-opts)
+     (convert-tools-strict [(vec tools) strict-opts])
+     (convert-tools tools))))
 
 (defn schemas->tools
   "批量转换 OpenAI schemas 为工具定义
