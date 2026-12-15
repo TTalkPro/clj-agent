@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-15
+
+发布版本号补丁：`clj-agent-client 1.1.0` 的坐标在 Clojars 上已不可复用（远端无 1.1.0 工件，但重新部署会被
+不可变坐标规则拒绝），故全部模块同步升到 `1.1.1`。代码内容与 `1.1.0` 相同。
+
 ## [1.1.0] - 2026-12-15
 
 工具参数校验回到 Clojure / Malli 自身的机制（TS-09～TS-13，设计 [designs/tool-schema-idiomatic.md](designs/tool-schema-idiomatic.md)）：
