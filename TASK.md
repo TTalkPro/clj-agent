@@ -4,7 +4,26 @@
 
 ---
 
-# 【当前轮】工具 schema 对齐 provider 文档：provider 感知的 strict、Anthropic 方言、工具名（2026-12-14）
+# 【当前轮】工具参数校验回到 Clojure / Malli 自身的机制（2026-12-15）
+
+> 起因：1.0 的校验用了 Malli，但强转是 schema 之外手写的一层（`[:ok x]` / `[:err r]` 元组、只转顶层）、约束是不透明的 `:fn`、
+> 错误只有字符串、数值靠 Java interop。用户定按建议五项全做、嵌套也强转（规则表不变）。
+> 设计：[designs/tool-schema-idiomatic.md](designs/tool-schema-idiomatic.md)。前序：数字强转规则表
+> [feedbacks/2026-12-14-coercion-integer-forms.md](feedbacks/2026-12-14-coercion-integer-forms.md)（数字强转规则表，本轮在其上做）。
+> 状态：**✅ 5 项全部完成**（2026-12-15；已随 1.1.0 定版提交）。编号续 `TS`。版本定 1.1.0（CHANGELOG [1.1.0] - 2026-12-15）；自 1.1.0 起版本号取自仓库根 VERSION 文件（对齐锦书 / 观澜）。
+> 门禁：`bb test` + `bb check-docs` + `clojure -M:test:copilotkit --focus :examples`。
+
+| # | 任务 | 状态 |
+|---|---|---|
+| [TS-09](tasks/TS-09.md) | 强转改成 Malli transformer（`:decode/tool` + `m/decoder`），嵌套也强转 | ✅ |
+| [TS-10](tasks/TS-10.md) | 约束用 Malli 内建带属性的 schema，`:fn` 只留表达不了的 | ✅ |
+| [TS-11](tasks/TS-11.md) | 错误先是数据：`:problems` + 命名空间关键字 `:type`，`:errors` 由它派生 | ✅ |
+| [TS-12](tasks/TS-12.md) | 数值用 Clojure 函数与数值塔（BigInt / Ratio / BigDecimal） | ✅ |
+| [TS-13](tasks/TS-13.md) | 强转按类型可扩展（宿主可注册 `:uuid` 等） | ✅ |
+
+---
+
+# 【上一轮】工具 schema 对齐 provider 文档：provider 感知的 strict、Anthropic 方言、工具名（2026-12-14）
 
 > 起因：对照 Anthropic structured outputs / define tools 与 OpenAI function calling 文档审查 1.0 工具 schema——
 > strict 开不了（方言没接 provider）、`:openai-strict` 把可选参数逼成必填、没有 Anthropic 方言、工具名不查。
@@ -22,7 +41,7 @@
 
 ---
 
-# 【上一轮】MCP 服务端推送 + 服务端拆模块（0.10，2026-12-09）
+# 【更早】MCP 服务端推送 + 服务端拆模块（0.10，2026-12-09）
 
 > 起因：coxswain 对外提供 MCP，只用了 clj-agent-mcp 的 `handle-message` / `check-headers`，HTTP 端点、推送流、`ping`、
 > 工具出错处理都是它自己补的；用户定先把缺口补进 clj-agent，之后 coxswain 改用 clj-agent 的 MCP HTTP 端点 + 守卫 + Jetty。

@@ -182,18 +182,18 @@ clj-agent/
 
 ### 从 Clojars 安装（推荐）
 
-全部模块发布在 [im.ttalk group](https://clojars.org/groups/im.ttalk)，版本号形如 `1.0.x`（各模块同步）。最新版本见 group 页面或 [CHANGELOG.md](CHANGELOG.md)。
+全部模块发布在 [im.ttalk group](https://clojars.org/groups/im.ttalk)，版本号取自仓库根 `VERSION` 文件（各模块同步）。最新版本见 group 页面或 [CHANGELOG.md](CHANGELOG.md)。
 
 在 `deps.edn` 中按需引入：
 
 ```clojure
 ;; deps.edn —— 最小组合：运行时 + 一家 provider + 工具集
-{:deps {im.ttalk/clj-agent-client   {:mvn/version "1.0.xxx"}   ;; Agent 运行时（传递引入 core）
-        im.ttalk/clj-agent-provider {:mvn/version "1.0.xxx"}    ;; 厂商适配器（传递引入 http）
-        im.ttalk/clj-agent-tools    {:mvn/version "1.0.xxx"}}}  ;; 编码工具集
+{:deps {im.ttalk/clj-agent-client   {:mvn/version "1.1.0"}   ;; Agent 运行时（传递引入 core）
+        im.ttalk/clj-agent-provider {:mvn/version "1.1.0"}    ;; 厂商适配器（传递引入 http）
+        im.ttalk/clj-agent-tools    {:mvn/version "1.1.0"}}}  ;; 编码工具集
 ```
 
-> 版本 `1.0.xxx` 是示例——升级时以 [Clojars group 页面](https://clojars.org/groups/im.ttalk)为准，全部模块保持同一版本号。
+> 版本 `1.1.0` 是示例——升级时以 [Clojars group 页面](https://clojars.org/groups/im.ttalk)为准，全部模块保持同一版本号。
 
 ### 其他安装方式（本地开发 / 团队协作场景）
 
@@ -242,9 +242,9 @@ bb release core       # 或只装某一个
 
 ```clojure
 ;; deps.edn
-{:deps {im.ttalk/clj-agent-client {:mvn/version "1.0.xxx"}     ;; agent 运行时（引 core）
-        im.ttalk/clj-agent-provider {:mvn/version "1.0.xxx"}     ;; 厂商适配器
-        im.ttalk/clj-agent-tools {:mvn/version "1.0.xxx"}}}      ;; 编码工具集
+{:deps {im.ttalk/clj-agent-client {:mvn/version "1.1.0"}     ;; agent 运行时（引 core）
+        im.ttalk/clj-agent-provider {:mvn/version "1.1.0"}     ;; 厂商适配器
+        im.ttalk/clj-agent-tools {:mvn/version "1.1.0"}}}      ;; 编码工具集
 ```
 
 > **建议**：生产依赖用上面的 Clojars 坐标；本地开发调试用方式 A，团队共享或 CI/CD 用方式 B，需要离线使用或与 Maven 生态集成用方式 C。
@@ -268,7 +268,7 @@ bb release core       # 或只装某一个
 
 ## CHANGELOG
 
-所有版本变更见 [CHANGELOG.md](CHANGELOG.md)（按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织；版本号形如 `0.x.<git-count>`，各模块同步）。
+所有版本变更见 [CHANGELOG.md](CHANGELOG.md)（按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织；版本号取自仓库根 `VERSION` 文件，各模块同步）。
 
 ## 快速开始
 
@@ -976,7 +976,7 @@ bb jar           # 打包五个模块；bb jar core 只打一个
 bb install       # 装到本地 ~/.m2
 bb release       # 逐模块 clean → jar → install（发布前完整流程）
 bb deploy        # 推 Clojars（需 CLOJARS_USERNAME / CLOJARS_PASSWORD）
-bb version       # 当前版本号（1.0.<git-count-revs>）
+bb version       # 当前版本号（仓库根 VERSION 文件，发版时改它）
 bb jlink-check   # 按 scripts/jlink-modules.txt 造 jlink 运行时，在里面起 MCP 端点 + Jetty 冒烟
 
 bb repl                       # 带全部模块源码的 REPL
@@ -985,7 +985,7 @@ bb repl simpleagent_examples  # 先加载某个 example 再进 REPL
 
 构建/发布本体在根 `build.clj`（tools.build），`bb` 只是入口——也可以直接
 `clojure -T:build jar :module core`。五个模块共用一份构建代码：同一套 pom-data、
-同一个 `1.0.<git-count>` 版本方案，靠 `b/set-project-root!` 切模块目录。
+同一个版本号（仓库根 `VERSION` 文件），靠 `b/set-project-root!` 切模块目录。
 
 > **为什么 client/provider 打包前要先 install core**：它俩的 `deps.edn` 里 core 是
 > `{:local/root ".."}`，而 `write-pom` 写不出本地路径的合法 Maven 坐标——不处理的话

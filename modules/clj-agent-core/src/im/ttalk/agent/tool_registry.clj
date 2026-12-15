@@ -85,7 +85,7 @@
   "内联工具的参数校验（`:input-examples` 用）：外来 schema 经 fail-open 桥编译；编译不了 ⇒ 不校验。"
   [t]
   (if-let [explain (some-> (or (:input_schema t) (:parameters t)) ts/json-schema->malli m/explainer)]
-    (fn [example] (seq (ts/explain->lines (explain (ts/normalize-args example)))))
+    (fn [example] (seq (ts/explain->problems (explain (ts/normalize-args example)))))
     (constantly nil)))
 
 (defn prepare-inline-tools

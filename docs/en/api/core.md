@@ -101,15 +101,49 @@ and Malli validation (single engine, see `docs/tool-schema-design.md`):
 
 | Declaration | Accepts | Becomes | Rejected |
 |---|---|---|---|
-| `:int` | `3`, `"3"`, `"3.0"` | `Long` | `"3.5"`, `"abc"`, `3.5` |
-| `:number` | numbers, `"3.5"` | `Double` | `"abc"` |
+| `:int` | `3`, `"3"`, `"3.0"`, `"1e3"`, `3N`, `3.0M` | `Long` | `"3.5"`, `"abc"`, `3.5`, `2.5M`, `1/2`, floats beyond 2^53 |
+| `:number` | numbers (incl. `3N`, `1/2`, `2.5M`), `"3.5"`, `"1e3"` | `Double` | `"abc"`, `"1d"`, `"0x1p3"`, overflow |
 | `:boolean` | booleans, `"true"` / `"false"` | boolean | `"maybe"`, `1` |
 | `:string` | strings | unchanged | numbers (not converted) |
 
-Coercion applies to **top-level parameters only** (nested objects/arrays are not
-deep-coerced); `nil` counts as "not provided"; unknown keys are preserved. The tool
-body receives the coerced values — **do not `parse-long` an `:int` parameter**, it is
-already a number.
+Coercion is attached to the generated Malli schema (`:decode/tool` on each typed
+node, run by the named transformer `tool-schema/tool-transformer`, compiled at load
+time into `:tool/args-decoder`), so it applies at **every level** — `"3"` inside
+`:items {:type "integer"}` or `"true"` inside a nested object is coerced too. When any
+value fails to coerce, only the coercion failures are reported. `nil` counts as "not
+provided"; unknown keys are preserved. The tool body receives the coerced values —
+**do not `parse-long` an `:int` parameter**, it is already a number.
+
+Coercion per type is the multimethod `tool-schema/decode-tool-value`; hosts can register
+custom declared types (return the input unchanged when it cannot be decoded):
+
+```clojure
+(defmethod tool-schema/decode-tool-value :uuid [_ v]
+  (or (when (string? v) (parse-uuid v)) v))
+
+(deftool find-order "Find an order." [[id :uuid "Order id"]] id)  ;; body gets a java.util.UUID
+```
+
+### Validation problems as data
+
+Failed results of `tool/validate-args` / `tool/invoke`, and the `:error` map of a
+chat-client tool call (var and inline tools), carry `:problems` alongside the
+unchanged `:errors` lines — one problem per line, lines are derived from problems
+(`tool-schema/problem->line`):
+
+```clojure
+[{:path    [:opts :tags 0]             ;; value path (Malli :in)
+  :in-str  "opts.tags[0]"
+  :type    :im.ttalk.agent.tool/type   ;; see below
+  :value   1                           ;; original value; pr-str > 200 chars ⇒ truncated text + :truncated? true
+  :message "应为字符串"}]
+```
+
+`:type` (`tool-schema/problem-types`) is one of `:im.ttalk.agent.tool/missing-key`,
+`extra-key`, `type`, the coercion failures `too-long` / `exp-range` / `unsafe-float` /
+`overflow` / `out-of-range`, `constraint` (declared constraints) and `author` (your
+`:args-schema`). Invalid `:input-examples` throw `ex-info` with
+`{:type :im.ttalk.agent/invalid-tool-args :tool name :errors […] :problems […]}`.
 
 ### Malli `:args-schema`
 
@@ -141,7 +175,12 @@ load time; invalid args are reported before the tool body runs:
   stay required in the schema.
 - Generated errors are Chinese (`city: 应为字符串（实为 1）`); errors from the author
   schema fall back to Malli's own messages — authorship stays with the author.
-- Inline tool maps (delegate tools, MCP, A2A) are validated too: their JSON Schema
+- Declared constraints become Malli built-ins (`[:int {:min :max}]`, `[:string {:min :max}]`,
+  `[:sequential {:min :max} …]`, `[:re]`, `[:enum]`, `[:>]` / `[:<]`), so the generated
+  schema can be inspected and exported with `malli.json-schema/transform`.
+- An author schema may carry its own `:decode/tool`; it runs after the generated coercion.
+- Inline tool maps (delegate tools, MCP, A2A) are validated too (validate-only, never
+  coerced): their JSON Schema
   goes through a **fail-open bridge** (`tool-schema/json-schema->malli`). Recognized
   keywords compile into Malli; unknown constructs (`$ref`, `anyOf`, `oneOf`, `allOf`,
   `format`, …) degrade to `:any` — never guessed, so a legal call is never rejected.

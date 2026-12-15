@@ -171,6 +171,12 @@
         (is (str/includes? (str (:value r)) "limit"))
         (is (some? (:error r)))))))
 
+(deftest var-tool-validation-error-carries-problems
+  (testing "经 chat-client 调用 deftool 失败：:error 里带 :problems（TS-11）"
+    (let [r (call (client [#'strict-search]) :strict-search {:q "x" :limit 0})]
+      (is (= [{:path [:limit] :in-str "limit" :type :im.ttalk.agent.tool/constraint :value 0 :message "应 ≥ 1"}]
+             (get-in r [:error :problems]))))))
+
 ;;; ============================================================
 ;;; wire 声明：:strict / :input-examples / :wire-extra
 ;;; ============================================================

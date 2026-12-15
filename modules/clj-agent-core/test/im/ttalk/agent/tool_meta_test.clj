@@ -210,7 +210,10 @@
         (is (re-find #"参数校验失败" value))
         (is (re-find #"n: 应 ≥ 1（实为 0）" value))
         (is (zero? @calls))
-        (is (= :semantic (:class error)))))
+        (is (= :semantic (:class error)))
+        (testing "错误先是数据（TS-11）：:error 里带 :problems"
+          (is (= [{:path [:n] :in-str "n" :type :im.ttalk.agent.tool/constraint :value 0 :message "应 ≥ 1"}]
+                 (:problems error))))))
     (testing "缺参"
       (is (re-find #"缺少必需参数: n"
                    (:value (chat-client/invoke-tool k :echo {} {})))))

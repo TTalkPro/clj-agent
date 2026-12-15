@@ -102,6 +102,10 @@
 - **I-4**：外来 schema 一律 fail-open：宁可漏校验，不可误拒合法调用；
 - **I-5**：错误消息**随 schema 走**（`:error/message`），formatter 只负责路径 + 取值 + 排版。
 
+> 2026-12-15（TS-09～TS-13，[`designs/tool-schema-idiomatic.md`](../designs/tool-schema-idiomatic.md)）新增两条：
+> **I-7 强转跟着 schema 走**（生成 schema 上的 `:decode/tool`，加载期编译的 decoder 执行，schema 之外没有第二份强转逻辑）；
+> **I-8 错误先是数据**（`:problems`，字符串行由它派生、一一对应）。
+
 ---
 
 ## 3. 运行时层：params → Malli
@@ -114,13 +118,14 @@
 |---|---|---|
 | `:string` | `{"type":"string"}` | `:string` |
 | `:int` | `{"type":"integer"}` | `:int` |
-| `:number` | `{"type":"number"}` | `:double` |
+| `:number` | `{"type":"number"}` | `:double`（强转后校验） |
 | `:boolean` | `{"type":"boolean"}` | `:boolean` |
-| `:enum [..]` | `enum` | `[:enum ..]` |
-| `:minimum` / `:maximum` | `minimum` / `maximum` | `[:>= n]` / `[:<= n]` |
+| `:enum [..]` | `enum` | `[:enum ..]`（含数字的枚举按数值比，`1` = `1.0`：`:fn` + `:json-schema/enum`） |
+| `:minimum` / `:maximum` | `minimum` / `maximum` | `[:int {:min n :max m}]` / `[:double {:min n :max m}]`（TS-10；外来 schema 用 `[:>= n]` / `[:<= m]`） |
+| `:exclusive-minimum` / `:exclusive-maximum` | `exclusiveMinimum` / `exclusiveMaximum` | `[:> n]` / `[:< m]` |
 | `:pattern` | `pattern` | `[:re #"..."]` |
 | `:min-length` / `:max-length` | `minLength` / `maxLength` | `[:string {:min n :max m}]` |
-| `:min-items` / `:max-items` | `minItems` / `maxItems` | `[:vector {:min n :max m} :item]` |
+| `:min-items` / `:max-items` | `minItems` / `maxItems` | `[:sequential {:min n :max m} :item]` |
 | `:items` | `items` | item schema |
 | `:properties` / `:required` / `:additional-properties` | 嵌套 object | 嵌套 `[:map ...]`（`additionalProperties:false` → `{:closed true}`） |
 
@@ -133,18 +138,23 @@
 
 | 声明类型 | 接受 | 转换 | 拒绝 |
 |---|---|---|---|
-| `:int` | 整数、`"3"`、`"3.0"` | → long | `"3.5"`、`"abc"`、`3.5` |
-| `:number` | 数字、`"3.5"` | → double | `"abc"` |
+| `:int` | 整数、\|x\| ≤ 2^53 的整数值浮点、`"3"`、`"3.0"`、`"1e3"`（数字串按 BigDecimal 精确算，2026-12-14 起） | → long | `"3.5"`、`"abc"`、`3.5`、超过 2^53 的浮点、超长 / 指数越界的串 |
+| `:number` | 数字、`"3.5"`、`"1e3"` | → double | `"abc"`、`"1d"` / `"0x1p3"`（数字串先过 `[+-]?\d+(\.\d+)?([eE][+-]?\d+)?`）、溢出 |
 | `:boolean` | `true/false`、`"true"/"false"` | → boolean | `"maybe"`、`1` |
 | `:string` | 字符串 | 不转 | 数字**不转**（声明是 string 就是 string） |
-| `:array` / `:object` | 结构正确者 | 不转（嵌套不做深转，见下） | — |
+| `:array` / `:object` | 结构正确者 | 本身不转；元素 / 属性按各自声明强转（2026-12-15 起嵌套也转，TS-09） | — |
 
 三条边界规则：
 
 - **nil 视同未给**（可选参数给 `null` → 取默认值 / 缺省），与 0.x 的宽容一致；
 - **未知键保留**（不报错，也不丢），与 0.x 一致；
-- **只转顶层参数**：嵌套对象/数组内部不做深度强转——深转需要一套「嵌套声明」的支持，
-  1.0 不做（记为已知边界，见 §7 风险 R-4）。
+- ~~**只转顶层参数**~~：1.0 只转顶层（§7 风险 R-4）。**2026-12-15（TS-09）起嵌套也强转**：强转挂在生成的
+  Malli schema 上（类型节点的 `:decode/tool`，命名 transformer `tool-schema/tool-transformer`，加载期编译成
+  `:tool/args-decoder`），`:map` / `:sequential` 自然递归——`:items {:type "integer"}` 里的 `"3"`、嵌套对象里的 `"true"`
+  都转。解析不了就原样返回（Malli 惯例），交给 schema 报类型错；失败原因由类型节点的 `:error/fn` 按值重算，文案不变。
+  有强转失败（任一层）时只报强转失败。外来 JSON Schema（MCP / 内联）**仍只校验不强转**（I-4）。
+  按类型的强转是多方法 `tool-schema/decode-tool-value`，宿主可为自定义声明类型注册（TS-13）；数值认 Clojure 数值塔
+  （BigInt / Ratio / BigDecimal，TS-12）。
 
 为什么改：`:int` 参数在函数体里**永远应该是整数**。0.x 的宽容让函数体拿到 `"3"`，
 于是每个工具体都要自己 `parse-long`——**类型声明成了谎言**。OpenAI Agents Python 走的是
@@ -157,7 +167,11 @@
 ### 3.3 错误消息约定
 
 - **消息随 schema 走**：生成器在构造 Malli schema 时把中文 `:error/message` 挂上去
-  （`[:>= {:error/message "应 ≥ 1"} 1]`），Malli 的 `me/error-message` 直接读出；
+  （`[:> {:error/message "应 > 0"} 0]`；类型节点 `[:int {:min 1}]` 用 `:error/fn` 按值给出「应为整数」/「应 ≥ 1」/强转失败原因），
+  Malli 的 `me/error-message` 直接读出；
+- **错误先是数据**（2026-12-15，TS-11）：explain 先变成 `:problems`
+  `[{:path :in-str :type :value :message}]`（`:type` 见 `tool-schema/problem-types`），字符串行由它派生；
+  同一路径有类型错时不再报该路径上的约束；
 - **formatter 只做三件事**：把 Malli 的值路径（`:in`）渲染成 `opts.tags[1]`、
   带上出错值（`（实为 1）`）、一次报全并排序；
 - **格式**：`path: 消息（实为 值）`，缺参固定为 `缺少必需参数: path`；
@@ -276,7 +290,7 @@ JSON Schema → Malli 的桥**只做编译，不做校验**：
 | R-1 | 强转改变工具体收到的值 | 防御性解析的工具体抛异常 | §6.4 迁移指南 + 差分测试矩阵 |
 | R-2 | 强转规则歧义（`"3.0"`→`:int`？`:number` 统一 double？） | 行为不可预期 | coercion 表写死 + 差分测试逐条钉住 |
 | R-3 | 生成器与 JSON Schema 投影漂移 | 两套约束不一致 | 同一 `parsed-params` 双投影 + 往返测试 |
-| R-4 | 嵌套不做深转 | 嵌套里的 `"3"` 仍会让工具体炸 | 明确写进文档；1.1 再议 |
+| R-4 | 嵌套不做深转 | 嵌套里的 `"3"` 仍会让工具体炸 | ✅ 已解决（2026-12-15，TS-09：强转挂在 schema 上，嵌套也转） |
 | R-5 | dialect 变换静默改语义 | 模型收到的约束与作者意图不符 | open object 等情况**报错**而非尽量转 |
 | R-6 | MCP schema 恶意/畸形 | DoS 或误拒 | 节点预算 + 深度上限 + fail-open |
 | R-7 | 旧校验器删除引入回归 | 工具行为变化 | 差分测试（旧 vs 新 verdict 矩阵）后再删 |
@@ -322,3 +336,4 @@ JSON Schema → Malli 的桥**只做编译，不做校验**：
 | [`TS-03`](../tasks/TS-03.md) | dialect 模块（`:default`/`:openai-strict`/`:gemini`）+ 加固清单 | ✅ 已完成 |
 | [`TS-04`](../tasks/TS-04.md) | fail-open 桥 + 内联/MCP 工具校验挂点 | ✅ 已完成 |
 | [`TS-05`](../tasks/TS-05.md)～[`TS-08`](../tasks/TS-08.md) | 对齐 provider 文档：provider 感知的 strict、`:anthropic-strict`、`:openai-strict` 补全、工具名（见 [`designs/tool-schema-wire.md`](../designs/tool-schema-wire.md)） | ✅ 已完成 |
+| [`TS-09`](../tasks/TS-09.md)～[`TS-13`](../tasks/TS-13.md) | 回到 Clojure / Malli 自身的机制：强转挂在 schema 上（嵌套也转，R-4 解决）、约束用 Malli 内建 schema、`:problems`、数值塔、按类型可扩展的强转（见 [`designs/tool-schema-idiomatic.md`](../designs/tool-schema-idiomatic.md)） | ✅ 已完成 |

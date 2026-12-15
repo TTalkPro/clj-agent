@@ -1,8 +1,60 @@
 # Changelog
 
-本项目版本号形如 `1.0.<git-count>`（各模块同步）。本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织。
+本项目版本号取自仓库根 `VERSION` 文件（各模块同步；1.1.0 起，此前为 `x.y.<git-count>`）。本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织。
 
 ## [Unreleased]
+
+## [1.1.0] - 2026-12-15
+
+工具参数校验回到 Clojure / Malli 自身的机制（TS-09～TS-13，设计 [designs/tool-schema-idiomatic.md](designs/tool-schema-idiomatic.md)）：
+强转挂在生成的 Malli schema 上、约束用 Malli 内建 schema、错误先是数据、数值认 Clojure 数值塔、强转按类型可扩展。
+规则表（下面 🐛 那条）与错误文案不变；唯一有意的行为变化是**嵌套也强转**。
+
+### 📦 发布方案
+
+- **版本号改由仓库根 `VERSION` 文件给出**（对齐锦书 / 观澜）：`build.clj`、`bb version`、`examples/release_consumer_live_test.clj`
+  都读它，缺文件或空文件构建直接报错；发版时改 `VERSION`。此前是 `1.0.<git-count>`（按提交数自动算），1.0.x 的号不再续。
+
+### ✨ 新增
+
+- **强转跟着 schema 走**（TS-09）：生成的运行时 schema 在类型节点上挂 `:decode/tool`，由命名 transformer
+  `tool-schema/tool-transformer` 执行（`m/decoder`，加载期编译一次，元数据新增 `:tool/args-decoder`）；schema 之外不再有
+  第二份强转逻辑，`[:ok x]` / `[:err r]` 元组删除。作者 `:args-schema` 可自带 `:decode/tool`，在生成的强转之后生效。
+  `tool-schema/coerce-args` 签名与返回形状不变，内部走同一条路径；新的整条调用前路径是 `tool-schema/check-args`。
+- **错误先是数据**（TS-11）：`tool/validate-args` / `tool/invoke` 的失败结果、chat-client 工具调用的 `:error`（var 工具与
+  内联 / MCP 工具）新增 `:problems` —— `[{:path [:opts :tags 0] :in-str "opts.tags[0]" :type … :value … :message "…"}]`，
+  `:type` 是 `:im.ttalk.agent.tool/missing-key` / `extra-key` / `type` / `too-long` / `exp-range` / `unsafe-float` /
+  `overflow` / `out-of-range` / `constraint` / `author`（`tool-schema/problem-types`）；`:errors`（字符串行）由它派生
+  （`tool-schema/explain->problems` / `problem->line`），形状与文案不变。`:input-examples` 不合 ⇒ 抛的 ex-info 带
+  `{:type :im.ttalk.agent/invalid-tool-args :tool 名 :problems […]}`。
+- **强转按类型可扩展**（TS-13）：多方法 `tool-schema/decode-tool-value`（按校验族 / 自定义声明类型分派），内置
+  `:int` / `:number` / `:boolean`；宿主可为自定义声明类型注册（如 `[id :uuid "…"]` ⇒ `parse-uuid`）。自定义类型的运行时 schema
+  仍是 `:any`、wire 侧类型照旧。
+
+### 🔧 行为细节
+
+- **嵌套也强转**（TS-09，原风险 R-4 消失）：`:items {:type "integer"}` 里的 `"3"`、嵌套对象里的 `"true"` 也转成声明类型；
+  嵌套强转失败与顶层同一条规则——有强转失败时只报强转失败（`opts.depth: 应为整数（实为 "1.5"）`）。外来 JSON Schema
+  （MCP / 内联工具）**仍只校验不强转**。
+- **约束是 Malli 内建 schema**（TS-10）：`[:int {:min :max}]` / `[:double {:min :max}]`、`[:string {:min :max}]`、
+  `[:sequential {:min :max} …]`、`[:re]`、`[:enum]`、`[:>]` / `[:<]`；`:fn` 只留数值等价枚举（`1` = `1.0`，带
+  `:json-schema/enum`）。生成的 schema 可内省、`malli.json-schema/transform` 可导出（往返测试钉住）。外来 schema 的
+  integer / number 节点要收 BigInteger / `3.0` / 任何数，类型节点仍是谓词、边界用 `[:>=]` / `[:<=]`。
+- **同一路径类型错时不再报约束**：原来只有数值边界这样（`:fn` 守卫），现在 pattern / 枚举 / 长度也一样——
+  `s: 应为字符串（实为 1）` 不再跟一行 `s: 应匹配 /…/（实为 1）`。
+- **数值认 Clojure 数值塔**（TS-12）：`:int` 收 BigInt（`3N`，超出 long 报「超出 64 位整数范围」）、整数值的 Ratio、
+  BigDecimal（`3.0M` → 3，`2.5M` 拒；`1E+999999999M` 按位数立刻拒）；`:number` 收它们并转 double，转出无穷报
+  「超出浮点数范围」（原来 `(double 巨大 BigInteger)` 得到 Infinity 照收）。实现换成 `parse-long` / `parse-double`（过正则闸之后）
+  / `bigdec` / `abs` / `NaN?` / `infinite?` / `clojure.math/floor`。
+- `:number` 声明的默认值也过 decoder（`:default 2` 校验时是 2.0；工具体经解构 `:or` 拿到的仍是字面量）。
+
+### 🐛 修复
+
+- **参数强转的数字串改按精确十进制算**（[feedbacks/2026-12-14-coercion-integer-forms.md](feedbacks/2026-12-14-coercion-integer-forms.md)，与 beamai 同表）：
+  `:int` 的 `"9007199254740993.0"` 原来经 `Double/parseDouble` 悄悄变成 9007199254740992，现在精确收下；`"1e3"` / `"2.5e1"` 原来被拒，
+  现在收为 1000 / 25；有小数部分的照旧拒绝、绝不截断。数字串只认 `[+-]?\d+(\.\d+)?([eE][+-]?\d+)?`（去首尾空白）——`:number` 不再收
+  Java 特有写法 `"1d"` / `"0x1p3"`；去空白后超过 400 字符报「数字过长」，|指数| > 400 报「指数超出范围」。`:int` 收到浮点只收 |x| ≤ 2^53
+  的整数值（更大的报「超出可精确表示的整数范围（±2^53），请直接给整数」——原来浮点 1e20 报「超出 64 位整数范围」）。
 
 ## [1.0.0] - 2026-12-14（工具参数 schema 1.0 与 provider 感知的 strict）
 

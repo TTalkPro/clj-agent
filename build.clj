@@ -20,15 +20,24 @@
 
      clojure -T:build jar :module core # 只做单个模块（core/client/provider/agui/tools）
 
-   或经 babashka：bb jar / bb install / bb release / bb deploy（见 bb.edn）。"
+   或经 babashka：bb jar / bb install / bb release / bb deploy（见 bb.edn）。
+
+   版本 = 仓库根 VERSION 文件（唯一版本源，对齐锦书 / 观澜；发版时改它，格式 a.b.c）。全部模块同一个版本号。"
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.tools.build.api :as b]
             [deps-deploy.deps-deploy :as dd]))
 
-;; 版本在项目根算一次：git-count-revs 跟着 *project-root* 走，但全部模块同属一个
-;; 仓库、共用 1.0.<git-count> 逐提交对齐的版本方案，故不允许按模块各算各的。
-(def version (format "1.0.%s" (b/git-count-revs nil)))
+(defn- release-version
+  "根 VERSION 是唯一版本源（pom / jar 名 / tag 都用它）。在项目根读一次——*project-root* 之后会切到各模块目录，
+   全部模块同属一个仓库、共用一个版本号。缺文件或空文件直接抛。"
+  []
+  (let [version (str/trim (slurp (io/file "VERSION")))]
+    (when (str/blank? version)
+      (throw (ex-info "根 VERSION 为空" {:path "VERSION"})))
+    version))
+
+(def version (release-version))
 
 (def ^:private scm-url "https://github.com/TTalkPro/clj-agent")
 
