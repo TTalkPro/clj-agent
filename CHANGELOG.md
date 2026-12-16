@@ -4,6 +4,18 @@
 
 ## [Unreleased]
 
+## [1.1.2] - 2026-12-16
+
+### ✨ 新增
+
+- **压缩护住这一轮的用户原话**（观澜反馈 2026-12-15）：`compaction-filter` 新增 `:keep-last-user?`（最后一条真正的用户消息永远
+  留在视图里）与 `:protect? (fn [message])`（一般形式，两者取并）。丢最老不丢被护的、摘要把它钉在摘要之后（缓存记 `:pinned`，
+  命中缓存照带）；`drop-oldest` 多一个可选 `protect?` 参数，`compact` 收 `:protect`，新增 `last-user-protector`。缺省关，旧行为不变。
+
+### 🐛 修复
+
+- （同一处）长工具循环里 `drop-oldest` 第一刀就丢掉这一轮的用户原话 —— 打开 `:keep-last-user?` 即不再发生。
+
 ## [1.1.1] - 2026-12-15
 
 发布版本号补丁：`clj-agent-client 1.1.0` 的坐标在 Clojars 上已不可复用（远端无 1.1.0 工件，但重新部署会被
