@@ -180,20 +180,46 @@
                        :else m)]
               (recur (inc i) seen (conj! out m')))))))))
 
+(defn- next-cut
+  "地板之后第一个不拆对的切点；没有 ⇒ 最后一条。"
+  [ms floor]
+  (let [forbidden (forbidden-cuts ms)]
+    (or (first (filter #(not (nth forbidden %)) (range (inc floor) (count ms))))
+        (dec (count ms)))))
+
 (defn drop-oldest
   "丢最老（摘要失败 / 没得摘时的退路）：从地板（system + 摘要）之后按整条安全段往前丢，
-   直到整包 < threshold；至少留最后一条。"
-  [msgs threshold est-opts]
-  (loop [ms (vec msgs)]
-    (let [floor (drop-floor ms)]
-      (if (or (<= (count ms) (inc floor))
-              (< (tokens/estimate-request ms est-opts) threshold))
-        ms
-        (let [forbidden (forbidden-cuts ms)
-              cut (or (first (filter #(not (nth forbidden %)) (range (inc floor) (count ms))))
-                      (dec (count ms)))
-              nxt (into (subvec ms 0 floor) (subvec ms cut))]
-          (if (>= (count nxt) (count ms)) ms (recur nxt)))))))
+   直到整包 < threshold；至少留最后一条。
+   `protect?`（可省）：被丢的那段里它说要护的消息**不丢**，按原次序钉在地板之后（之后不再参与丢），
+   如这一轮用户的原话（`:keep-last-user?`）。被护的只能是不成对的消息（user / 摘要），
+   工具调用与结果照常成对丢。"
+  ([msgs threshold est-opts] (drop-oldest msgs threshold est-opts nil))
+  ([msgs threshold est-opts protect?]
+   (loop [ms (vec msgs) pinned 0]
+     (let [floor (+ (drop-floor ms) pinned)]
+       (if (or (<= (count ms) (inc floor))
+               (< (tokens/estimate-request ms est-opts) threshold))
+         ms
+         (let [cut (next-cut ms floor)
+               kept (if protect? (filterv protect? (subvec ms floor cut)) [])
+               nxt (-> (subvec ms 0 floor) (into kept) (into (subvec ms cut)))]
+           ;; 这一段全是被护的 ⇒ 只是把地板往后挪（照样算进展）；一条没动 ⇒ 停
+           (if (and (>= (count nxt) (count ms)) (empty? kept)) ms (recur nxt (+ pinned (count kept))))))))))
+
+(defn last-user-protector
+  "`:keep-last-user?` 用的谓词：护住 msgs 里最后一条真正的用户消息（⛔ 摘要、⛔ `<system-reminder>`）。
+   没有 ⇒ nil。"
+  [msgs]
+  (when-let [u (last (filter #(and (msg/user? %) (not (summary-message? %)) (not (reminder-message? %))) msgs))]
+    (fn [m] (= m u))))
+
+(defn- protector
+  "合起 `:protect?` 与 `:keep-last-user?` ⇒ 这一次请求的谓词或 nil。"
+  [protect? keep-last-user? view]
+  (let [lu (when keep-last-user? (last-user-protector view))]
+    (cond (and protect? lu) (fn [m] (or (lu m) (boolean (protect? m))))
+          protect? (fn [m] (boolean (protect? m)))
+          :else lu)))
 
 (defn render-transcript
   "一段消息 → 「角色: 内容」纯文字（摘要素材）：调用带名字与参数，结果长文掐头去尾。"
@@ -222,13 +248,24 @@
 ;;; 一次压缩（纯流程；摘要器经参数注入）
 ;;; ============================================================
 
+(defn- summary-result
+  "摘要成功：头部 + 摘要 + 被护的（摘掉那段里的）+ 尾部；仍超 ⇒ 再丢最老（护的照护）。"
+  [micro head cut summary thr est-opts protect done]
+  (let [sm (summary-message summary)
+        pinned (if protect (filterv #(and (protect %) (not (summary-message? %))) (subvec micro head cut)) [])
+        merged (-> (subvec micro 0 head) (conj sm) (into pinned) (into (subvec micro cut)))
+        merged (if (>= (tokens/estimate-request merged est-opts) thr) (drop-oldest merged thr est-opts protect) merged)]
+    (done :summary merged :cut cut :summary-msg sm :pinned pinned)))
+
 (defn compact
   "需要就压：微压缩 → 摘要替换前缀 → 失败 / 没得摘退回丢最老。
 
-   参数：msgs、threshold、opts {:budget :est-opts :summarizer（nil = 不摘要）}
+   参数：msgs、threshold、opts {:budget :est-opts :summarizer（nil = 不摘要）
+          :protect（(fn [m]) 或 nil：丢最老 / 被摘的那段里要护住、原样留在视图里的消息）}
    返回：{:kind :none|:micro|:summary|:drop :messages :before :after
-          :cut（:summary 时，msgs 里的下标）:summary-msg :summary-failed?}"
-  [msgs thr {:keys [budget est-opts summarizer]}]
+          :cut（:summary 时，msgs 里的下标）:summary-msg :pinned（:summary 时钉在摘要后的被护消息）
+          :summary-failed?}"
+  [msgs thr {:keys [budget est-opts summarizer protect]}]
   (let [msgs (vec msgs)
         est #(tokens/estimate-request % est-opts)
         before (est msgs)
@@ -245,14 +282,11 @@
                 cut (when summarizer (find-safe-cut micro head budget))
                 transcript (when (and cut (> cut head)) (render-transcript (subvec micro head cut)))]
             (if (str/blank? transcript)
-              (done :drop (drop-oldest micro thr est-opts))
+              (done :drop (drop-oldest micro thr est-opts protect))
               (let [summary (try (summarizer transcript) (catch Throwable _ nil))]
                 (if (str/blank? summary)
-                  (done :drop (drop-oldest micro thr est-opts) :summary-failed? true)
-                  (let [sm (summary-message summary)
-                        merged (-> (subvec micro 0 head) (conj sm) (into (subvec micro cut)))
-                        merged (if (>= (est merged) thr) (drop-oldest merged thr est-opts) merged)]
-                    (done :summary merged :cut cut :summary-msg sm)))))))))))
+                  (done :drop (drop-oldest micro thr est-opts protect) :summary-failed? true)
+                  (summary-result micro head cut summary thr est-opts protect done))))))))))
 
 ;;; ============================================================
 ;;; 摘要器
@@ -301,7 +335,7 @@
 ;;; ============================================================
 
 (defprotocol CompactionStore
-  "每会话压缩状态里**可持久**的那部分：`{:cache {:prefix-n :prefix-hash :summary-msg :head}
+  "每会话压缩状态里**可持久**的那部分：`{:cache {:prefix-n :prefix-hash :summary-msg :head :pinned?}
    :failures n}`（EDN 可往返）。进程内的瞬时量（上次送出的视图、provider 报的 token）
    不经过它。实现方：调用发生在请求路径上，要快；抛异常 filter 会吞掉并当作没有缓存。"
   (cs-get [s conversation-id] "状态 map 或 nil。")
@@ -342,11 +376,13 @@
 (defn- apply-cache
   "缓存的摘要还对得上（历史前 n 条 hash 不变）→ [视图 offset-fn]，否则 [msgs identity]。
    offset-fn 把视图下标映射回原历史下标（仅对摘要之后的下标有意义）。"
-  [msgs {:keys [prefix-n prefix-hash summary-msg head] :as cache}]
+  [msgs {:keys [prefix-n prefix-hash summary-msg head pinned] :as cache}]
   (if (and cache (>= (count msgs) prefix-n)
            (= prefix-hash (hash (subvec msgs 0 prefix-n))))
-    [(-> (subvec msgs 0 head) (conj summary-msg) (into (subvec msgs prefix-n)))
-     (fn [v] (+ (- v (inc head)) prefix-n))]
+    (let [pins (vec pinned)
+          skip (+ (inc head) (count pins))]
+      [(-> (subvec msgs 0 head) (conj summary-msg) (into pins) (into (subvec msgs prefix-n)))
+       (fn [v] (+ (max 0 (- v skip)) prefix-n))])
     [msgs identity]))
 
 (defn- strip-trailing-reminder [msgs]
@@ -369,9 +405,14 @@
                         `(in-memory-store {:max-conversations ..})`）
    - :on-compaction     (fn [{:keys [conversation-id kind before after]}]) 观察
                         kind ∈ :micro :summary :drop :overflow-recovery
-   - :max-conversations 摘要缓存最多记几个会话（缺省 1024，按最近使用淘汰；只对缺省 store 生效）"
+   - :max-conversations 摘要缓存最多记几个会话（缺省 1024，按最近使用淘汰；只对缺省 store 生效）
+   - :keep-last-user?   true ⇒ 这一次请求里最后一条真正的用户消息（这一轮的原话）永远留在视图里：
+                        丢最老不丢它、摘要把它前后摘掉也把它原样钉在摘要之后（缺省 false = 旧行为）
+   - :protect?          (fn [message] -> bool)：更一般的护法，被护的消息同上（与 :keep-last-user? 取并）。
+                        只护不成对的消息（user / 文本 assistant）；工具调用与结果照常成对处置"
   [& {:keys [budget summarizer overflow? recover-overflow? use-reported-usage?
-             write-back-store write-back store on-compaction max-conversations]
+             write-back-store write-back store on-compaction max-conversations
+             keep-last-user? protect?]
       :or {recover-overflow? true use-reported-usage? true max-conversations 1024}}]
   (let [budget (merge default-budget budget)
         overflow? (or overflow? default-overflow?)
@@ -411,7 +452,8 @@
         (fn [conv msgs view offset thr est-opts st]
           (let [allow-summary? (and summarizer (< (or (:failures st) 0) (:max-consecutive-failures budget)))
                 r (compact view thr {:budget budget :est-opts est-opts
-                                     :summarizer (when allow-summary? summarizer)})]
+                                     :summarizer (when allow-summary? summarizer)
+                                     :protect (protector protect? keep-last-user? view)})]
             (case (:kind r)
               :summary
               (let [new-n (offset (:cut r))
@@ -421,10 +463,11 @@
                       (pput! conv #(assoc % :cache nil :failures 0))
                       (touch! conv #(assoc % :sent nil)))
                   (pput! conv #(assoc % :failures 0
-                                      :cache {:prefix-n new-n
-                                              :prefix-hash (hash (subvec msgs 0 new-n))
-                                              :summary-msg (:summary-msg r)
-                                              :head head}))))
+                                      :cache (cond-> {:prefix-n new-n
+                                                      :prefix-hash (hash (subvec msgs 0 new-n))
+                                                      :summary-msg (:summary-msg r)
+                                                      :head head}
+                                               (seq (:pinned r)) (assoc :pinned (:pinned r)))))))
               :drop (when (:summary-failed? r) (pput! conv #(update % :failures (fnil inc 0))))
               nil)
             (when (not= :none (:kind r))

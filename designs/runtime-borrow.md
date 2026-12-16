@@ -65,6 +65,11 @@
   其结果）把 `[head, cut)` 换成一条摘要（user 角色、`:compaction/summary true` 标记，`<context-summary>` 包装）→ 摘要后
   仍超则继续丢最老。摘要器 `(fn [transcript] -> 字符串|nil)` 可注入；`(compaction/chat-model-summarizer cm)` 用一个
   ChatModel 生成。没有摘要器 / 无可摘前缀 / 摘要失败 → 微压缩 + **丢最老**（按安全段丢）。
+- **护住消息**（2026-12-15，观澜反馈 `feedbacks/2026-12-15-chartroom-drop-oldest-keeps-turn-user.md`）：
+  `:keep-last-user? true` ⇒ 这一次请求里最后一条真正的用户消息（⛔ 摘要、⛔ `<system-reminder>`）永远留在视图里；
+  `:protect? (fn [message])` 是一般形式（两者取并）。丢最老时被护的不丢、按原次序钉在地板之后；摘要把它所在那段摘掉时
+  也把它原样钉在摘要之后，摘要缓存记 `:pinned`，下一次请求命中缓存照样带上。只护不成对的消息，工具调用与结果照常成对处置。
+  缺省都关 = 旧行为（Keelson KeepUserMessages 的对应件，R-01 当年没搬）。
 - 连续失败：同一会话摘要器连续失败 `:max-consecutive-failures`（3）次 → **该会话停用摘要器**（仍做微压缩+丢最老，
   不会因为停用而撞窗）。成功一次清零。
 - **超长恢复**：`(chain req)` 抛出/返回被判定为超长 → 强压（阈值 = min(正常阈值, 本次送出量×0.75)）后**重发一次**。
