@@ -200,13 +200,32 @@
         (seq writes) (assoc :writes writes)
         error        (assoc :error error)))))
 
+(defn- delivered?
+  "这一件 return-direct 调用算不算交卷：⛔ 被拒（record 里 `:rejected`）；声明了谓词 ⇒ 谓词对结果给真值
+   （谓词抛异常 ⇒ 不算，记 warn —— 宁可多问模型一轮，不把可能是打回的话当答案）。"
+  [chat-client tc rec]
+  (let [result (:result rec)
+        pred (registry/return-direct-when chat-client (:name tc))]
+    (and (not= :rejected result)
+         (or (nil? pred)
+             (try (boolean (pred result))
+                  (catch Throwable t
+                    (log/warn "return-direct 谓词抛异常，按未交卷处理:" (:name tc) (ex-message t))
+                    false))))))
+
 (defn- return-direct-batch?
   "整批是否 return-direct。与 Spring AI 一致取**全体**语义（allMatch）：
    混批（部分声明）时继续正常回灌 LLM——「一半直接返回、一半交给模型」
-   没有自洽解释。"
-  [chat-client calls]
+   没有自洽解释。
+
+   **失败先于交卷**（Keelson 反馈 2026-12-16）：本批有任何一件出错（抛异常 / 参数校验不过 / 超时，见 `errors`）
+   或被 gate 拒绝、或谓词不认 ⇒ ⛔ 收尾，照常回灌 —— 否则打回 / 报错原文会被当成最终答案，模型没有下一轮重做。
+   `records` 是累计的，本批是最后 `(count calls)` 条、与 calls 同序（`collect-batch` 按原始序排回）。"
+  [chat-client calls records errors]
   (and (seq calls)
-       (every? #(registry/return-direct-tool? chat-client (:name %)) calls)))
+       (empty? errors)
+       (every? #(registry/return-direct-tool? chat-client (:name %)) calls)
+       (every? true? (map #(delivered? chat-client %1 %2) calls (take-last (count calls) records)))))
 
 (defn- direct-response
   "把工具结果消息拼成最终响应（return-direct 时不再问 LLM，结果即答案）。"
@@ -1008,7 +1027,7 @@
                             ;; :direct-messages 交给调用方落库——正常路径下工具结果是靠
                             ;; **下一次 invoke-chat** 经 memory filter 落库的，这里没有
                             ;; 下一次，不补落库就会在历史里留下悬空 tool_use。
-                            (return-direct-batch? chat-client calls)
+                            (return-direct-batch? chat-client calls records errors)
                             {:status :completed
                              :response (direct-response messages)
                              :tool-context context

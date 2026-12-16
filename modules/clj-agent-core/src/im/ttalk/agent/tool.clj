@@ -20,7 +20,11 @@
    支持敏感标记: {:sensitive true}
    支持只读 context: {:context true}
    支持串行标记: {:serial true}（副作用工具，批内并行时整批退化为按序执行）
-   支持直接返回: {:return-direct true}（结果即最终答案，不再回灌 LLM）
+   支持直接返回: {:return-direct true}（结果即最终答案，不再回灌 LLM）——**只在这一批都成功时**：
+     抛异常 / 参数校验不过 / 被 gate 拒绝的调用不算交卷，照常回灌让模型重来（1.1.3）。
+     业务上的「打回」（工具正常返回一句「请重做」）库看不出来 ⇒ 给谓词：
+     {:return-direct (fn [result] …)}——result 是交给模型的那个结果，真值才收尾，否则照常回灌。
+     另一条路：不标 :return-direct，成功时返回 `(end-turn r)`（见该函数）。
    支持 Malli 参数校验: {:args-schema [:map [:city :string] …]}（见下）
    支持 strict（provider 感知）: {:strict true}——provider 的 wire 层按自己的方言变换并带 `strict: true`
      （OpenAI ⇒ `:openai-strict`、Anthropic ⇒ `:anthropic-strict`，不认 strict 的 provider 不带）；
@@ -494,6 +498,12 @@
 ;;; deftool 宏
 ;;; ============================================================
 
+(defn- return-direct-form
+  "deftool 的 `:return-direct` 选项 ⇒ 写进 var 元数据的形式：true / false / nil 照布尔；
+   其余（`(fn [result] …)`、谓词符号）原样留着在加载期求值成谓词。"
+  [x]
+  (if (or (nil? x) (boolean? x)) (boolean x) x))
+
 (defmacro deftool
   "定义工具函数
 
@@ -578,7 +588,7 @@
                  ~description
                  {:tool/sensitive ~(boolean (:sensitive opts))
                   :tool/serial    ~(boolean (:serial opts))
-                  :tool/return-direct ~(boolean (:return-direct opts))
+                  :tool/return-direct ~(return-direct-form (:return-direct opts))
                   :tool/retry     ~(:retry opts)
                   :tool/timeout   ~(:timeout opts)
                   :tool/category  ~(:category opts :general)
@@ -591,7 +601,7 @@
                  ~description
                  {:tool/sensitive ~(boolean (:sensitive opts))
                   :tool/serial    ~(boolean (:serial opts))
-                  :tool/return-direct ~(boolean (:return-direct opts))
+                  :tool/return-direct ~(return-direct-form (:return-direct opts))
                   :tool/retry     ~(:retry opts)
                   :tool/timeout   ~(:timeout opts)
                   :tool/category  ~(:category opts :general)
@@ -606,7 +616,7 @@
                  ~description
                  {:tool/sensitive ~(boolean (:sensitive opts))
                   :tool/serial    ~(boolean (:serial opts))
-                  :tool/return-direct ~(boolean (:return-direct opts))
+                  :tool/return-direct ~(return-direct-form (:return-direct opts))
                   :tool/retry     ~(:retry opts)
                   :tool/timeout   ~(:timeout opts)
                   :tool/category  ~(:category opts :general)
@@ -619,7 +629,7 @@
                  ~description
                  {:tool/sensitive ~(boolean (:sensitive opts))
                   :tool/serial    ~(boolean (:serial opts))
-                  :tool/return-direct ~(boolean (:return-direct opts))
+                  :tool/return-direct ~(return-direct-form (:return-direct opts))
                   :tool/retry     ~(:retry opts)
                   :tool/timeout   ~(:timeout opts)
                   :tool/category  ~(:category opts :general)
@@ -692,7 +702,7 @@
   (boolean (:tool/serial (meta v))))
 
 (defn return-direct-tool?
-  "检查 tool function 是否声明 :return-direct（结果即最终答案，不再回灌 LLM）
+  "检查 tool function 是否声明 :return-direct（结果即最终答案，不再回灌 LLM；声明了谓词也算）
 
    参数:
    - v: var 引用
@@ -700,6 +710,22 @@
    返回: boolean"
   [v]
   (boolean (:tool/return-direct (meta v))))
+
+(defn return-direct-spec
+  "tool function 的 :return-direct 声明原样：true / false / 谓词 `(fn [result] …)`（真值才收尾）。"
+  [v]
+  (let [x (:tool/return-direct (meta v))]
+    (if (fn? x) x (boolean x))))
+
+(defn end-turn
+  "工具成功交卷、要这一轮就此收尾时的返回值：`{:result r :writes {:loop/stop {:reason r :by by}}}`。
+   react 批后看到 `:loop/stop` ⇒ `:completed`，最终答案 = `(str r)`，`:stopped-by` = by（缺省 `:tool`）。
+
+   与 `{:return-direct true}` 的分别：这里由**工具自己**按业务成败决定 —— 打回时照常返回「请重做」（或抛异常），
+   不写 `:loop/stop`，模型就有下一轮；失败 / 被拒的调用 writes 本来就不生效，所以抛异常也不会误收尾。
+   同批别的工具照常执行完、结果照常落库。"
+  ([r] (end-turn r :tool))
+  ([r by] {:result r :writes {:loop/stop {:reason r :by by}}}))
 
 (defn retry-spec
   "读取 tool function 的 :retry 声明（deftool 选项，幂等工具 opt-in）。

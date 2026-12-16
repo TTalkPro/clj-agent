@@ -6,7 +6,7 @@
   (:require [clojure.test :refer [deftest testing is]]
             [im.ttalk.agent.chat-client :as chat-client]
             [im.ttalk.agent.context :as ctx]
-            [im.ttalk.agent.tool :refer [deftool]]
+            [im.ttalk.agent.tool :as tool :refer [deftool]]
             [im.ttalk.agent.memory :as memory]
             [im.ttalk.agent.model.response :as response]
             [im.ttalk.agent.filter.memory :as ma]
@@ -180,3 +180,104 @@
           result (react/invoke k store [{:role :user :content "hi"}] {:context (ctx/create)})]
       (is (= "完成" (response/response-text (:response result))))
       (is (= [:normal-tool] (mapv :name (:tool-calls-made result)))))))
+
+;;; ============================================================
+;;; 失败先于交卷（Keelson 反馈 2026-12-16）
+;;; ============================================================
+
+(def ^:private selection "原选段（自编示例，假装它有四百多字）")
+
+(deftool submit-throw
+  "提交整段改写（太短就抛异常）"
+  [[rewritten :string "整段改写"]]
+  {:return-direct true}
+  (if (< (count rewritten) (count selection))
+    (throw (ex-info (str "rewritten 只有 " (count rewritten) " 字，请重新提交完整的整段改写") {}))
+    rewritten))
+
+(deftool submit-checked
+  "提交整段改写（太短回业务错误；谓词认得它）"
+  [[rewritten :string "整段改写"]]
+  {:return-direct (fn [r] (not (re-find #"^\{\"error\"" (str r))))}
+  (if (< (count rewritten) (count selection))
+    (str "{\"error\":\"rewritten 只有 " (count rewritten) " 字，请重新提交\"}")
+    rewritten))
+
+(deftool submit-bad-pred
+  "谓词自己抛异常"
+  [[rewritten :string "整段改写"]]
+  {:return-direct (fn [_] (throw (ex-info "谓词坏了" {})))}
+  rewritten)
+
+(deftool submit-stop
+  "提交整段改写（成功才用 end-turn 收尾）"
+  [[rewritten :string "整段改写"]]
+  (if (< (count rewritten) (count selection))
+    (throw (ex-info "太短，请重新提交完整的整段改写" {}))
+    (tool/end-turn rewritten :submit)))
+
+(defn- retry-model
+  "第 1 次交 first-args，第 2 次交全稿，之后回一句文本。"
+  [tool-name first-args calls]
+  {:chat-fn (fn [_ _]
+              (case (int (swap! calls inc))
+                1 (response/make-response :text nil :tool-calls [{:id "c1" :name tool-name :args first-args}])
+                2 (response/make-response :text nil :tool-calls [{:id "c2" :name tool-name :args {:rewritten (str selection "（改）")}}])
+                (response/make-response :text "（模型又被问了一次）")))})
+
+(defn- run-retry [tool-var first-args & [opts]]
+  (let [calls (atom 0)
+        store (memory/in-memory-store)
+        k (build [tool-var] (retry-model (name (:name (meta tool-var))) first-args calls) store)
+        r (react/invoke k store [{:role :user :content "把选段整段改写"}]
+                        (merge {:context (ctx/create)} opts))]
+    {:r r :calls @calls :text (response/response-text (:response r))}))
+
+(deftest return-direct-failure-is-not-delivery-test
+  (testing "抛异常 ⇒ 回灌，模型第 2 次交全稿才收尾"
+    (let [{:keys [r calls text]} (run-retry #'submit-throw {:rewritten "短"})]
+      (is (= 2 calls))
+      (is (true? (:return-direct r)))
+      (is (= (str selection "（改）") text))))
+  (testing "参数校验不过 ⇒ 回灌（库自己写的「请修正后重试」不当答案）"
+    (let [{:keys [r calls text]} (run-retry #'submit-throw {})]
+      (is (= 2 calls))
+      (is (= (str selection "（改）") text))
+      (is (true? (:return-direct r)))))
+  (testing "gate 拒绝 ⇒ 回灌（拒绝文案不当答案）"
+    (let [n (atom 0)
+          gate (fn [_] (if (= 1 (swap! n inc)) {:reject "先别交"} :proceed))
+          {:keys [calls text]} (run-retry #'submit-throw {:rewritten (str selection "（改）")} {:tool-gate gate})]
+      (is (= 2 calls))
+      (is (= (str selection "（改）") text)))))
+
+(deftest return-direct-predicate-test
+  (testing "谓词不认（业务打回）⇒ 回灌；认了 ⇒ 收尾"
+    (let [{:keys [r calls text]} (run-retry #'submit-checked {:rewritten "短"})]
+      (is (= 2 calls))
+      (is (true? (:return-direct r)))
+      (is (= (str selection "（改）") text))))
+  (testing "一次就交对 ⇒ 1 次收尾"
+    (let [{:keys [calls text]} (run-retry #'submit-checked {:rewritten (str selection "（改）")})]
+      (is (= 1 calls))
+      (is (= (str selection "（改）") text))))
+  (testing "谓词抛异常 ⇒ 按未交卷：照常回灌，不炸回合"
+    (let [{:keys [r calls]} (run-retry #'submit-bad-pred {:rewritten "x"})]
+      (is (= 3 calls))
+      (is (= :completed (:status r)))
+      (is (nil? (:return-direct r)))))
+  (testing "声明了谓词也算声明了 return-direct"
+    (is (true? (tool/return-direct-tool? #'submit-checked)))
+    (is (fn? (tool/return-direct-spec #'submit-checked)))
+    (is (true? (tool/return-direct-spec #'handoff)))
+    (is (false? (tool/return-direct-spec #'normal-tool)))))
+
+(deftest end-turn-test
+  (testing "end-turn：打回（抛异常）有下一轮，成功才停回合"
+    (let [{:keys [r calls text]} (run-retry #'submit-stop {:rewritten "短"})]
+      (is (= 2 calls))
+      (is (= :completed (:status r)))
+      (is (= :submit (:stopped-by r)))
+      (is (= (str selection "（改）") text))))
+  (testing "形状"
+    (is (= {:result "x" :writes {:loop/stop {:reason "x" :by :tool}}} (tool/end-turn "x")))))

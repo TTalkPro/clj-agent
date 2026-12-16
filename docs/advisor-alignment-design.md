@@ -64,6 +64,12 @@ advisor 能观察/介入每一轮迭代。
 - 多个 return-direct 工具的结果按原序换行拼接为最终答案；
 - 与 `:sensitive`/gate/`:writes` 正交：屏障照常折叠，环境类失败照常暂停
   （env-pause 优先于 return-direct 判定）。
+- **失败先于交卷**（1.1.3，Keelson 反馈 2026-12-16）：本批有任何一件抛异常 / 参数校验不过 / 超时 / 被 gate 拒绝
+  ⇒ ⛔ 收尾，照常回灌让模型重来 —— 从前只看声明，打回 / 报错原文（连库自己写的「请修正后重试」）都被当成最终答案。
+- **业务打回**（工具正常返回一句「请重做」）库看不出来 ⇒ 声明成谓词 `{:return-direct (fn [result] …)}`：
+  result 是交给模型的那个结果，真值才算交卷；谓词抛异常按未交卷（记 warn）。
+- 另一条路：不标 `:return-direct`，成功时返回 `(tool/end-turn r)`（= `{:result r :writes {:loop/stop {:reason r :by :tool}}}`）——
+  由工具自己决定收不收尾；失败的调用 writes 本来就不生效。
 
 **落库这一刀（易漏）**：正常路径下，某轮工具结果是靠**下一轮 invoke-chat**
 经 memory filter 落库的（每轮只向 invoke-chat 传 delta）。return-direct 没有

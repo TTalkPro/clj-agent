@@ -36,6 +36,7 @@
 | [2026-12-14](2026-12-14-tool-schema-vs-provider-docs.md) | 工具 schema 对照 provider 官方文档：strict 开不了（方言没接 provider）、`:openai-strict` 把可选参数逼成必填、没有 Anthropic 方言、工具名不查、`input_examples` 无入口 | beamai 移植审查 | 🟡 不报错；手工开 strict 即 400 / 可选参数被编值 | ✅ 已修（2026-12-14）：provider 感知的 strict（`:strict` / `:strict-tools`，wire 层选 `:openai-strict` / `:anthropic-strict`，转不了或超上限按非 strict 发 + warning）、`:openai-strict` 可选改可空 + 清理、新 `:anthropic-strict`、`:input-examples` / `:wire-extra`、工具名校验 + 外来名清洗（TS-05～TS-08） |
 | [2026-12-14](2026-12-14-coercion-integer-forms.md) | 参数强转：integer 字段 `"9007199254740993.0"` 经浮点偏 1、`"1e3"` 误拒、`:number` 收 `"1d"` / `"0x1p3"` | 外部用户（beamai 同步） | 🟡 不报错，值悄悄偏 | ✅ 已修（1.1.0） |
 | [2026-12-15](2026-12-15-chartroom-drop-oldest-keeps-turn-user.md) | compaction：drop-oldest 把这一轮用户的原话丢掉，要 :protect? / :keep-last-user? | chartroom | 🟡 长循环里答非所问 | ✅ 已修（1.1.2，`:keep-last-user?` / `:protect?`） |
+| [2026-12-16](2026-12-16-keelson-return-direct-ignores-failure.md) | `:return-direct` 不看工具成败：抛异常 / 参数校验不过 / 业务打回的那句话都被当成最终答案收尾，模型没有下一轮重做（`react.clj:203` 只看声明） | Keelson（替锦书转报） | 🔴 不报错，打回原文成了答案 | ✅ 已修（1.1.3）：出错 / 被拒不算交卷照常回灌；`:return-direct` 收谓词；新增 `tool/end-turn` |
 
 > 背景：happy（ClojureScript + UIx 的 AG-UI 客户端）2026-09-03/04 拿
 > `examples/copilotkit/demo_server.clj`（`:4002`）做主力联调后端，逐页对着

@@ -2,7 +2,19 @@
 
 本项目版本号取自仓库根 `VERSION` 文件（各模块同步；1.1.0 起，此前为 `x.y.<git-count>`）。本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织。
 
-## [Unreleased]
+## [1.1.3] - 2026-12-16
+
+### 🐛 修复
+
+- **return-direct 不看工具成败就收尾**（Keelson 替锦书转报 2026-12-16）：声明了 `{:return-direct true}` 的工具抛异常、参数校验不过、
+  超时或被 gate 拒绝时，这一轮照样 `:completed` 收尾，打回 / 报错原文成了最终答案、模型没有下一轮重做。现在本批有任何一件
+  出错或被拒 ⇒ 照常回灌（`react/return-direct-batch?` 看 `errors` 与本批 records）。
+
+### ✨ 新增
+
+- deftool `:return-direct` 收谓词 `(fn [result] …)`：真值才收尾 —— 给「工具正常返回、内容是业务打回」那一类；谓词抛异常按未交卷。
+  `tool/return-direct-spec`、`tool-registry/return-direct-when` 读它；`return-direct-tool?` 仍是「声明了没有」。
+- `tool/end-turn`：工具成功交卷时返回它 ⇒ 写 `:loop/stop` 停回合（`:stopped-by` 可指定），宿主不必碰框架内部键。
 
 ## [1.1.2] - 2026-12-16
 
