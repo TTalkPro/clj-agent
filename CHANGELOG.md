@@ -2,6 +2,28 @@
 
 本项目版本号取自仓库根 `VERSION` 文件（各模块同步；1.1.0 起，此前为 `x.y.<git-count>`）。本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织。
 
+## [1.2.0] - 2026-12-17
+
+### ✨ 新增
+
+- **前端工具结果可以带图**（designs/agui-rich-tool-results.md，RT-01～RT-06）：AG-UI 前端工具的 resume payload 增加可选的
+  `content` 字段（形状就是用户消息附件那份 `InputContent` 数组），`result` 文本在前、`content` 各部件在后，整条作为
+  tool 消息进历史；没有 `content` 时行为逐字不变。`frontend-tool-response-schema` 补上该字段。
+- `content/split-media`：多模态部件 → `{:text "…" :media […]}`；`msg/tool-result` 的 content 是中立部件向量时原样保存
+  （其余非字符串仍 `pr-str`）。
+- 三个 wire 翻译 tool 结果部件：Anthropic `tool_result.content` 走 `content->wire`（image/pdf，音视频抛 `:validation-error`）；
+  OpenAI Chat 的 tool 消息只带文本，媒体收拢到**整组连续 tool 消息之后**的一条合成 user 消息（wire 层专用，不进中立历史）；
+  OpenAI Responses 的 `function_call_output.output` 原生放 `input_text` / `input_image` 数组。
+- `image-retention-filter`（core filter，可选，缺省不挂）：`{:keep-last n :tools #{…}}` 只保留最后 n 张 tool 图片，
+  更早的换成 `"[image from round k omitted]"` 占位——只改发送视图，不改历史存储。
+- `/info` agent capabilities 新增 `custom.toolResultModalities`（缺省 `["image"]`，装配方可用 `:tool-result-modalities`
+  改；整份传 `:capabilities` 时尊重其接管）。
+
+### 📋 文档
+
+- 设计稿 [designs/agui-rich-tool-results.md](designs/agui-rich-tool-results.md)（含 RT-06 真机记录：智谱 glm-5.3-flash 三条路径全过，§九）；
+  docs/en AG-UI / core 章节同步；真机脚本 `examples/agui_rich_tool_result_live_test.clj`。
+
 ## [1.1.3] - 2026-12-16
 
 ### 🐛 修复
