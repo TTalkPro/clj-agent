@@ -70,6 +70,17 @@
       (some? content) (str content)
       :else (:text (msg :agui-server/frontend-no-result)))))
 
+(defn frontend-payload
+  "前端工具那支的 resume 载荷 → `:reply` 决策的 payload。`result` 仍是文本结果；
+   可选的 `payload.content`（AG-UI InputContent 数组）原样交给 runtime 翻成中立部件。
+   **没有 `content` 时行为逐字不变。**"
+  [resume-entry tool-result]
+  (let [content (when (map? (:payload resume-entry))
+                  (or (:content (:payload resume-entry))
+                      (get (:payload resume-entry) "content")))]
+    (cond-> {:message (frontend-reply resume-entry tool-result)}
+      (sequential? content) (assoc :content (vec content)))))
+
 (defn- bad-resume-entry? [e]
   (not (and (map? e)
             (let [id (:interruptId e)] (or (and (string? id) (not (str/blank? id))) (number? id)))
@@ -82,7 +93,7 @@
         (:args p) (assoc :args (:args p))
         (:message p) (assoc :message (:message p))
         (:cancelled? p) (assoc :cancelled? true)))
-    {:decision :reply :message (frontend-reply entry nil)}))
+    (assoc (frontend-payload entry nil) :decision :reply)))
 
 (defn- sep [] (:text (msg :agui-stock/list-separator)))
 
@@ -164,7 +175,7 @@
         (rt/resume-run! runtime conversation-id decision payload ctx-opts))
 
       resume-entry
-      (rt/resume-run! runtime conversation-id "reply" {:message (frontend-reply resume-entry tool-result)} ctx-opts)
+      (rt/resume-run! runtime conversation-id "reply" (frontend-payload resume-entry tool-result) ctx-opts)
 
       (and pending tool-result (contains? server-tool-names pending-name))
       (rt/resume-run! runtime conversation-id (decision-of (:content tool-result)) nil ctx-opts)

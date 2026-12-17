@@ -8,6 +8,8 @@
             [im.ttalk.agent.agui.runtime :as rt]
             [im.ttalk.agent.agui.support :as sup]
             [im.ttalk.agent.agui.tools :as agui-tools]
+            [im.ttalk.agent.model.content :as content]
+            [im.ttalk.agent.model.message :as msg]
             [im.ttalk.agent.memory :as memory]
             [im.ttalk.agent.pause :as pause]
             [im.ttalk.agent.tool :refer [deftool]]))
@@ -174,6 +176,54 @@
     (let [af (agui-tools/agent-fn {:provider (sup/provider [{:text "ok"}])})
           a (af {:conversation-id "c1" :tools []})]
       (is (nil? (get-in a [:callbacks :on-tool-call]))))))
+
+(deftest frontend-tool-result-carries-image-test
+  (testing "resume payload 带 content（AG-UI InputContent）→ 工具结果带中立部件进历史"
+    (let [[p seen] (sup/capturing (sup/provider [(tool-call "fe-1" "inspect_drawing" {})
+                                                 {:text "左边是红的"}]))
+          r (rt/runtime {:agent-fn (agui-tools/agent-fn
+                                    {:provider p
+                                     :memory (memory/in-memory-store)
+                                     :pause-store (pause/in-memory-pause-store)})})
+          fe-tool (agui-tools/frontend-tool {:name "inspect_drawing"
+                                             :parameters {:type "object" :properties {}}})
+          c (sup/collector)]
+      (rt/subscribe r "c1" {:on-event (:on-event c)})
+      (rt/start-run! r "c1" "看图" {:tools [fe-tool]})
+      (is (sup/wait-for #(= :run/paused (:type (last ((:events c)))))))
+      (rt/resume-run! r "c1" "reply"
+                      {:message "### Findings"
+                       :content [{:type "image"
+                                  :source {:type "data" :value "QUJD" :mimeType "image/png"}
+                                  :metadata {:filename "inspect-round-1.png"}}]})
+      (is (sup/wait-for #(= :run/finished (:type (last ((:events c))))))
+          "带部件的结果不该把续跑搞炸")
+      (let [tool-msg (some #(when (= :tool (msg/role %)) %) (second @seen))]
+        (is (some? tool-msg) "第二次模型调用里要有那条 tool 消息")
+        (is (content/parts? (msg/content tool-msg)) "content 是部件向量，不是 pr-str 出来的字符串")
+        (is (= "### Findings" (content/text-of (msg/content tool-msg))))
+        (is (= 1 (count (filter content/image? (msg/content tool-msg)))))
+        (is (= "QUJD" (:data (first (filter content/image? (msg/content tool-msg)))))))
+      (rt/shutdown! r)))
+
+  (testing "没有 content 时逐字不变（只有 result 文本）"
+    (let [[p seen] (sup/capturing (sup/provider [(tool-call "fe-1" "show-dialog" {})
+                                                 {:text "ok"}]))
+          r (rt/runtime {:agent-fn (agui-tools/agent-fn
+                                    {:provider p
+                                     :memory (memory/in-memory-store)
+                                     :pause-store (pause/in-memory-pause-store)})})
+          fe-tool (agui-tools/frontend-tool {:name "show-dialog"
+                                             :parameters {:type "object" :properties {}}})
+          c (sup/collector)]
+      (rt/subscribe r "c1" {:on-event (:on-event c)})
+      (rt/start-run! r "c1" "弹个框" {:tools [fe-tool]})
+      (is (sup/wait-for #(= :run/paused (:type (last ((:events c)))))))
+      (rt/resume-run! r "c1" "reply" {:message "{\"clicked\":\"ok\"}"})
+      (is (sup/wait-for #(= :run/finished (:type (last ((:events c)))))))
+      (let [tool-msg (some #(when (= :tool (msg/role %)) %) (second @seen))]
+        (is (= "{\"clicked\":\"ok\"}" (msg/content tool-msg))))
+      (rt/shutdown! r))))
 
 (deftest state-settled-before-terminal-event-test
   ;; 终态事件扇给订阅者的那一刻,run-status 必须已经是最终状态(⛔ 还是 :running)——订阅者一收到终态就起下一轮

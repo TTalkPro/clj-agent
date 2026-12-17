@@ -101,19 +101,50 @@
                           :content (msg/content m)            ; 可为 nil
                           :tool_calls (mapv tool-call->wire (msg/tool-calls m))})
                  {:role "assistant" :content (msg/content m)})
-    :tool      {:role "tool"
-                :tool_call_id (msg/tool-call-id m)
-                :content (msg/content m)}
+    :tool      (let [split (content/split-media (msg/content m))]
+                 {:role "tool"
+                  :tool_call_id (msg/tool-call-id m)
+                  :content (:text split)})
     ;; 未知 role：尽力透传
     {:role (clojure.core/name (msg/role m)) :content (msg/content m)}))
 
 (defn neutral->wire
   "把中立消息列表转成 OpenAI chat messages 列表。
 
+   tool 消息只放文本；同一组**连续** tool 消息里的媒体部件收拢到组后的一条
+   合成 user 消息（wire 层专用，不进中立历史）。不能插在 tool 消息中间——
+   API 要求 tool 消息紧跟 assistant 的 tool_calls。
+
    返回：{:messages [wire-msg ...]}
    （system 作为普通消息内联，故无独立 :system 字段）"
   [neutral-msgs]
-  {:messages (mapv (comp msg->wire msg/normalize) neutral-msgs)})
+  (let [pending? (fn [media] (some (comp seq :parts) media))
+        attach (fn [messages media]
+                 (if (pending? media)
+                   (conj messages
+                         {:role "user"
+                          :content (->> media
+                                         (mapcat (fn [{:keys [name call-id parts]}]
+                                                   (when (seq parts)
+                                                     (into [{:type "text"
+                                                             :text (str "Attached by tool " name " (" call-id "):")}]
+                                                           (map-indexed (fn [idx part] (part->wire part idx)) parts)))))
+                                         vec)})
+                   messages))
+        {:keys [messages media]}
+        (reduce (fn [{:keys [messages media]} m]
+                  (if (msg/tool? m)
+                    ;; tool 消息：文本进 wire，媒体先攒着，等整组结束再补
+                    {:messages (conj messages (msg->wire m))
+                     :media (conj media {:name (str (:name m))
+                                         :call-id (msg/tool-call-id m)
+                                         :parts (:media (content/split-media (msg/content m)))})}
+                    ;; 非 tool 消息：先把攒下的媒体作为合成 user 消息补上
+                    {:messages (-> messages (attach media) (conj (msg->wire m)))
+                     :media []}))
+                {:messages [] :media []}
+                (map msg/normalize neutral-msgs))]
+    {:messages (attach messages media)}))
 
 ;;; ============================================================
 ;;; OpenAI 响应 → 中立

@@ -98,3 +98,23 @@
       (is (= :user (msg/role m)))
       (is (content/parts? (msg/content m)))
       (is (= 2 (count (msg/content m)))))))
+
+(deftest split-media-test
+  (let [img (content/image-part "data:image/png;base64,QUJD")]
+    (testing "文本进 :text（换行连接），文件部件进 :media，相对顺序保持"
+      (is (= {:text "看图\n说话" :media [img]}
+             (content/split-media [(content/text-part "看图")
+                                   img
+                                   (content/text-part "说话")]))))
+
+    (testing "只有文件部件 → 文本为空串"
+      (is (= {:text "" :media [img]} (content/split-media [img]))))
+
+    (testing "字符串 / nil / 空向量按文本路径走"
+      (is (= {:text "纯文本" :media []} (content/split-media "纯文本")))
+      (is (= {:text "" :media []} (content/split-media nil)))
+      (is (= {:text "" :media []} (content/split-media []))))
+
+    (testing "厂商原生块不进 :media（wire 层原样透传的那类）"
+      (is (= {:text "raw" :media []}
+             (content/split-media [{:type "text" :text "raw"}]))))))

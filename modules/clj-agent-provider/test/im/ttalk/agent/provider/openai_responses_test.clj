@@ -2,6 +2,7 @@
   (:require [clojure.test :refer [deftest is testing]]
             [im.ttalk.agent.model :as proto]
             [im.ttalk.agent.model.message :as msg]
+            [im.ttalk.agent.model.content :as content]
             [im.ttalk.agent.provider.factory.builder :as builder]
             [im.ttalk.agent.provider.factory.config :as config]
             [im.ttalk.agent.provider.openai-responses :as provider]
@@ -58,6 +59,17 @@
   (testing "tool result becomes a function_call_output item"
     (is (= [{:type "function_call_output" :call_id "call_1" :output "done"}]
            (:input (wire/neutral->wire nil [(msg/tool-result "call_1" "search" "done")])))))
+
+  (testing "带部件的 tool result 原生放图：output 是 input_text/input_image 数组（RT-00）"
+    (let [img (content/image-part "data:image/png;base64,QUJD")]
+      (is (= [{:type "function_call_output"
+               :call_id "call_1"
+               :output [{:type "input_text" :text "### Findings"}
+                        {:type "input_image" :image_url "data:image/png;base64,QUJD"}]}]
+             (:input (wire/neutral->wire
+                      nil
+                      [(msg/tool-result "call_1" "inspect_drawing"
+                                        [(content/text-part "### Findings") img])]))))))
 
 (deftest tools-and-params-test
   (testing "chat function schemas flatten for responses"

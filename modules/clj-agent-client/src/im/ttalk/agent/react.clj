@@ -20,6 +20,7 @@
             [im.ttalk.agent.async :as async]
             [im.ttalk.agent.context :as ctx]
             [im.ttalk.agent.tool :as tool]
+            [im.ttalk.agent.model.content :as content]
             [im.ttalk.agent.model.error :as err]
             [im.ttalk.agent.model.message :as msg]
             [im.ttalk.agent.model.response :as response]
@@ -168,7 +169,8 @@
 
     ;; 答复即结果（ask-user 语义）：不执行工具，载荷直接作为工具结果回模型
     (and (map? decision) (contains? decision :reply))
-    {:tc tc :value (str (:reply decision)) :replied? true}
+    (cond-> {:tc tc :value (str (:reply decision)) :replied? true}
+      (content/parts? (:content decision)) (assoc :content (:content decision)))
 
     :else
     (let [fn-key (keyword (:name tc))
@@ -284,8 +286,14 @@
                 conflicts))
     ;; :writes 随消息进历史——event-sourcing 元数据，wire 层不发给 LLM；
     ;; 失败/被拒调用无 writes，历史中自然缺席
-    {:messages (mapv (fn [{:keys [tc value writes]}]
-                       (msg/tool-result (:id tc) (:name tc) value writes))
+    {:messages (mapv (fn [{:keys [tc value content writes]}]
+                       ;; 前端工具结果可以带部件：拼装顺序 = `result`（文本部件）在前，
+                       ;; `content` 各部件在后（designs/agui-rich-tool-results.md §二）
+                       (msg/tool-result (:id tc) (:name tc)
+                                        (if (content/parts? content)
+                                          (into [(content/text-part (str value))] content)
+                                          value)
+                                        writes))
                      results)
      :records  (into init-records
                      (map (fn [{:keys [tc value rejected?]}]
@@ -1518,7 +1526,9 @@
         (case decision
           :approved (constantly :proceed)
           :reply    (fn [tc] (if (= pending-id (:id tc))
-                               {:reply (:message payload)}
+                               (cond-> {:reply (:message payload)}
+                                 (content/parts? (:content payload))
+                                 (assoc :content (:content payload)))
                                :proceed))
           ;; 缺省 :rejected：当时被叫停的那几件拒绝（可带理由）；旧暂停态没有
           ;; :pending-ids 时回落到「gate 判暂停的」
@@ -1531,10 +1541,11 @@
         (if (empty? per)
           base-gate
           (fn [tc]
-            (if-let [{d :decision m :message} (get per (:id tc))]
+            (if-let [{d :decision m :message :as v} (get per (:id tc))]
               (case d
                 :approved :proceed
-                :reply {:reply m}
+                :reply (cond-> {:reply m}
+                         (content/parts? (:content v)) (assoc :content (:content v)))
                 (if m {:reject m} :reject))
               (base-gate tc))))
         resume-gate (if-let [note (:reject-note opts)]

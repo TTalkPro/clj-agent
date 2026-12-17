@@ -267,6 +267,10 @@ Built-ins added by the Spring AI round:
 - `completion-gate-filter` and `validation-turn-filter` do not retry refusals.
 - `tool-availability-filter` takes `(fn [tool-name] -> bool)` and drops unavailable
   tools from the current request's `:tools`.
+- `image-retention-filter` (namespace `im.ttalk.agent.filter.image-retention`, off by
+  default) takes `{:keep-last n :tools #{…}}` and keeps only the last n images in
+  matching tool results, replacing older ones with `"[image from round k omitted]"`.
+  It edits the send view only; stored history is untouched.
 
 ## Neutral model data
 
@@ -279,7 +283,8 @@ The `im.ttalk.agent.model.*` namespaces define the stable boundary:
   `:unspecified`), `response-raw-finish-reason`, `mark-refusal`, `refusal?`,
   `refusal-by`, `cacheable?`, and `throw-if-filtered!`.
 - `model.request`: `ChatRequest` and immutable option helpers.
-- `model.content`: multimodal text/image/file/audio parts.
+- `model.content`: multimodal text/image/file/audio parts; `parts?` and
+  `split-media` (parts -> `{:text … :media […]}`) for wire translation.
 - `model.error`: canonical error constructors, predicates, and formatting.
   `:content-filtered-error` covers `:guardrail-refusal-error`: `content-filtered?`
   matches both, `guardrail-refusal?` only the latter, and `content-filtered-ex`

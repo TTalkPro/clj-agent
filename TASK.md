@@ -4,7 +4,27 @@
 
 ---
 
-# 【当前轮】工具参数校验回到 Clojure / Malli 自身的机制（2026-12-15）
+# 【当前轮】工具结果带图（多模态 tool result）（2026-12-17）
+
+> 起因：happy 的「看图闭环」（happy 侧设计稿 §3.5）要让浏览器里的前端工具 `inspect_drawing` 把渲染出的 PNG
+> 交给模型看。现状下 resume 只有 `result` 一格，中立层把部件压成 EDN 文本，三个 wire 也不认。
+> 设计：[designs/agui-rich-tool-results.md](designs/agui-rich-tool-results.md)。RT-00 结论见该稿 §八。
+> 状态：**✅ RT-01～RT-06 全部完成**（2026-12-17；**只开发不提交**——用户定）。编号 `RT`。
+> 门禁：`bb test` + `bb check-docs` + `clojure -M:test:copilotkit --focus :examples`。
+
+| # | 任务 | 状态 |
+|---|---|---|
+| [RT-00](tasks/RT-00.md) | V0 核实：Responses `function_call_output` 能否带 `input_image`、Anthropic 真机、AG-UI capabilities 字段 | ✅ |
+| [RT-01](tasks/RT-01.md) | 中立层：`content/split-media`；`msg/tool-result` 保留部件向量 | ✅ |
+| [RT-02](tasks/RT-02.md) | 入站：resume payload 的 `content` → 中立部件；response schema 补字段 | ✅ |
+| [RT-03](tasks/RT-03.md) | 三个 wire 的 tool 部件翻译（含 Chat 的合成 user 消息位置规则） | ✅ |
+| [RT-04](tasks/RT-04.md) | `image-retention-filter`（可选，缺省不挂） | ✅ |
+| [RT-05](tasks/RT-05.md) | 能力位 `custom.toolResultModalities` + `/info` | ✅ |
+| [RT-06](tasks/RT-06.md) | 真机：前端工具结果带图交给模型看并据此改 DSL（智谱 glm-5.3-flash） | ✅ |
+
+---
+
+# 【上一轮】工具参数校验回到 Clojure / Malli 自身的机制（2026-12-15）
 
 > 起因：1.0 的校验用了 Malli，但强转是 schema 之外手写的一层（`[:ok x]` / `[:err r]` 元组、只转顶层）、约束是不透明的 `:fn`、
 > 错误只有字符串、数值靠 Java interop。用户定按建议五项全做、嵌套也强转（规则表不变）。

@@ -102,7 +102,7 @@
                  :call_id (str (msg/tool-call-id m))
                  :output (if (string? (msg/content m))
                            (msg/content m)
-                           (pr-str (msg/content m)))}]
+                           (content->wire (msg/content m)))}]
     ;; 未知 role：按 message 尽力透传，不让历史静默消失。
     [{:type "message"
       :role (name (msg/role m))

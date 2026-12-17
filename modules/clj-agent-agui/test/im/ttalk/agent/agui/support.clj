@@ -43,6 +43,28 @@
       resp))
   (tool->schema [_ tool] tool))
 
+(defrecord CapturingProvider [inner seen]
+  provider/ILLMProvider
+  (provider-name [_] (provider/provider-name inner))
+  (call-llm [_ config messages tools]
+    (swap! seen conj messages)
+    (provider/call-llm inner config messages tools))
+  (call-llm-stream [_ config messages tools on-token]
+    (swap! seen conj messages)
+    (provider/call-llm-stream inner config messages tools on-token))
+  (extract-tool-calls [_ response] (provider/extract-tool-calls inner response))
+  (extract-text [_ response] (provider/extract-text inner response))
+  (build-tool-result [_ tool-id content] (provider/build-tool-result inner tool-id content))
+  (supports-function-calling? [_] (provider/supports-function-calling? inner))
+  (supports-stream? [_] (provider/supports-stream? inner))
+  (tool->schema [_ tool] (provider/tool->schema inner tool)))
+
+(defn capturing
+  "给 provider 套一层，记录每次真正送去模型的消息。返回 `[provider seen-atom]`。"
+  [inner]
+  (let [seen (atom [])]
+    [(->CapturingProvider inner seen) seen]))
+
 (defn provider
   "responses 按顺序返回。
 

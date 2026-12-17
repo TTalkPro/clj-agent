@@ -4,6 +4,7 @@
   (:require [cheshire.core :as json]
             [clojure.test :refer [deftest is testing]]
             [im.ttalk.agent.agui.registry :as registry]
+            [im.ttalk.agent.model.content :as content]
             [im.ttalk.agent.server.agui.support :as s :refer [with-agui]]))
 
 (set! *warn-on-reflection* true)
@@ -48,3 +49,20 @@
       (is (= "no_pending_interrupt" (get-in r [:json :error]))))
     (is (= 400 (:status (s/post! c "agent/keel/run" (json/generate-string {:threadId "t" :runId "r" :resume {}}))))
         "resume 不是数组 ⇒ RunAgentInput 校验就回 400")))
+
+(deftest frontend-tool-result-with-image
+  (let [p (s/provider [(s/tool-call "tc-1" "confirm" {}) (s/text "看到了")])]
+    (with-agui [c (s/start (registry/registry [(s/entry "keel" p)]))]
+      (let [evs (:events (s/sse! c "agent/keel/run" (run-body "r-1")))
+            iid (get-in (peek evs) [:outcome :interrupts 0 :id])
+            resume [{:interruptId iid :status "resolved"
+                     :payload {:result "### Findings"
+                               :content [{:type "image"
+                                          :source {:type "data" :value "QUJD" :mimeType "image/png"}}]}}]
+            evs2 (:events (s/sse! c "agent/keel/run" (run-body "r-2" {:resume resume})))]
+        (is (= "RUN_FINISHED" (:type (peek evs2))))
+        (let [tool-msg (last (mapcat #(filter (fn [m] (contains? #{:tool "tool"} (:role m))) %) @(:asked p)))]
+          (is (= "### Findings" (content/text-of (:content tool-msg)))
+              "result 文本在前")
+          (is (= 1 (count (filter content/image? (:content tool-msg))))
+              "content 里的图跟着进了同一条 tool 消息"))))))
