@@ -37,6 +37,7 @@
 | [2026-12-14](2026-12-14-coercion-integer-forms.md) | 参数强转：integer 字段 `"9007199254740993.0"` 经浮点偏 1、`"1e3"` 误拒、`:number` 收 `"1d"` / `"0x1p3"` | 外部用户（beamai 同步） | 🟡 不报错，值悄悄偏 | ✅ 已修（1.1.0） |
 | [2026-12-15](2026-12-15-chartroom-drop-oldest-keeps-turn-user.md) | compaction：drop-oldest 把这一轮用户的原话丢掉，要 :protect? / :keep-last-user? | chartroom | 🟡 长循环里答非所问 | ✅ 已修（1.1.2，`:keep-last-user?` / `:protect?`） |
 | [2026-12-16](2026-12-16-keelson-return-direct-ignores-failure.md) | `:return-direct` 不看工具成败：抛异常 / 参数校验不过 / 业务打回的那句话都被当成最终答案收尾，模型没有下一轮重做（`react.clj:203` 只看声明） | Keelson（替锦书转报） | 🔴 不报错，打回原文成了答案 | ✅ 已修（1.1.3）：出错 / 被拒不算交卷照常回灌；`:return-direct` 收谓词；新增 `tool/end-turn` |
+| [2026-12-17](2026-12-17-resume-drops-frontend-tools.md) | **resume 续跑不带前端工具** ⇒ 前端工具答完之后模型手上没有任何前端工具，「检查 → 改 → 再检查」断在第 2 轮 | happy | 🔴 不报错 | ✅ 已修（1.2.1）：续跑与新 run 同一份 `:tools`（五支续跑都带）；挂起分类顺带修好 · 待报方复测 |
 
 > 背景：happy（ClojureScript + UIx 的 AG-UI 客户端）2026-09-03/04 拿
 > `examples/copilotkit/demo_server.clj`（`:4002`）做主力联调后端，逐页对着
