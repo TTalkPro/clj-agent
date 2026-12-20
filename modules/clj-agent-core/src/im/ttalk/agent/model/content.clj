@@ -243,3 +243,19 @@
                                         (map? %) (:text %)))
                                (str/join " "))
     :else ""))
+
+(defn split-media
+  "多模态部件向量 → `{:text <合并后的文本> :media <文件部件向量>}`。
+
+   工具结果的 wire 翻译要用它：OpenAI Chat 的 tool 消息只收文本，媒体得拆到
+   其后一条合成 user 消息上；文本留在原 tool 消息里。文本按 `\n` 连接——
+   与 `text-of` 的空格不同，工具结果里本来就是多行时不要被拼成一行。
+
+   文件部件（含图片 / PDF / 音频）进 `:media`；文本与厂商原生块进 `:text`。"
+  [parts]
+  (if (sequential? parts)
+    (let [{texts true media false}
+          (group-by (fn [p] (if (file-part? p) false true)) parts)
+          text (str/join "\n" (keep (fn [p] (if (string? p) p (:text p))) texts))]
+      {:text text :media (vec media)})
+    {:text (text-of parts) :media []}))

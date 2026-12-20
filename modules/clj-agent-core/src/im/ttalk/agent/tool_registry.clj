@@ -85,7 +85,7 @@
   "内联工具的参数校验（`:input-examples` 用）：外来 schema 经 fail-open 桥编译；编译不了 ⇒ 不校验。"
   [t]
   (if-let [explain (some-> (or (:input_schema t) (:parameters t)) ts/json-schema->malli m/explainer)]
-    (fn [example] (seq (ts/explain->lines (explain (ts/normalize-args example)))))
+    (fn [example] (seq (ts/explain->problems (explain (ts/normalize-args example)))))
     (constantly nil)))
 
 (defn prepare-inline-tools
@@ -165,7 +165,7 @@
               (tool/serial-tool? v)
               (normalize-retry (tool/retry-spec v))
               (tool/timeout-spec v)
-              (tool/return-direct-tool? v)
+              (tool/return-direct-spec v)
               ;; var 工具的校验在 tool/invoke 内做（强转 + Malli），这里不重复
               nil
               ;; 去可选 null 也在 tool/invoke 内做
@@ -178,7 +178,7 @@
               (boolean (:serial t))
               (normalize-retry (:retry t))
               (:timeout t)
-              (boolean (:return-direct t))
+              (let [rd (:return-direct t)] (if (fn? rd) rd (boolean rd)))
               ;; 内联 / MCP 工具：外来 JSON Schema 经 fail-open 桥编译成 explainer
               ;; （TS-04）。编译不了 / 根不是 object → nil = 该工具不校验，**不抛**
               ;; ——第三方 schema 再怪也不该炸 build-chat-client
@@ -296,6 +296,12 @@
    对标 Spring AI ToolCallingAdvisor 的 return direct。"
   [chat-client fn-name]
   (boolean (:return-direct (tool-meta chat-client fn-name))))
+
+(defn return-direct-when
+  "工具 :return-direct 声明的谓词 `(fn [result] …)`（声明的是 true / 没声明 ⇒ nil）。"
+  [chat-client fn-name]
+  (let [rd (:return-direct (tool-meta chat-client fn-name))]
+    (when (fn? rd) rd)))
 
 (defn retry-policy
   "工具的 :retry 声明（归一化已在装配期做掉）。仅 :transient 类错误按此策略

@@ -1,8 +1,120 @@
 # Changelog
 
-本项目版本号形如 `1.0.<git-count>`（各模块同步）。本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织。
+本项目版本号取自仓库根 `VERSION` 文件（各模块同步；1.1.0 起，此前为 `x.y.<git-count>`）。本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织。
 
-## [Unreleased]
+## [1.2.1] - 2026-12-17
+
+### 🐛 修复
+
+- **AG-UI resume 续跑不带前端工具**（happy 2026-12-17）：前端工具 interrupt 用 `resume[]` 答复后，续跑的那一段 LLM 调用里
+  工具列表只剩服务端工具——「检查 → 改 → 再检查」的第二次检查调不出来，弱一点的模型改调别的工具凑数、强一点的宣布工具不在，
+  全程不报错。现在续跑与新 run 共用同一份 `:tools`（审批类续跑也带）；runtime 挂起分类（等前端执行 / 等审批）吃的也是这份列表，
+  续跑里再调前端工具不再被报成审批。判据 `resume-test/resume-keeps-frontend-tools`（修前红）。
+
+## [1.2.0] - 2026-12-17
+
+### ✨ 新增
+
+- **前端工具结果可以带图**（designs/agui-rich-tool-results.md，RT-01～RT-06）：AG-UI 前端工具的 resume payload 增加可选的
+  `content` 字段（形状就是用户消息附件那份 `InputContent` 数组），`result` 文本在前、`content` 各部件在后，整条作为
+  tool 消息进历史；没有 `content` 时行为逐字不变。`frontend-tool-response-schema` 补上该字段。
+- `content/split-media`：多模态部件 → `{:text "…" :media […]}`；`msg/tool-result` 的 content 是中立部件向量时原样保存
+  （其余非字符串仍 `pr-str`）。
+- 三个 wire 翻译 tool 结果部件：Anthropic `tool_result.content` 走 `content->wire`（image/pdf，音视频抛 `:validation-error`）；
+  OpenAI Chat 的 tool 消息只带文本，媒体收拢到**整组连续 tool 消息之后**的一条合成 user 消息（wire 层专用，不进中立历史）；
+  OpenAI Responses 的 `function_call_output.output` 原生放 `input_text` / `input_image` 数组。
+- `image-retention-filter`（core filter，可选，缺省不挂）：`{:keep-last n :tools #{…}}` 只保留最后 n 张 tool 图片，
+  更早的换成 `"[image from round k omitted]"` 占位——只改发送视图，不改历史存储。
+- `/info` agent capabilities 新增 `custom.toolResultModalities`（缺省 `["image"]`，装配方可用 `:tool-result-modalities`
+  改；整份传 `:capabilities` 时尊重其接管）。
+
+### 📋 文档
+
+- 设计稿 [designs/agui-rich-tool-results.md](designs/agui-rich-tool-results.md)（含 RT-06 真机记录：智谱 glm-5.3-flash 三条路径全过，§九）；
+  docs/en AG-UI / core 章节同步；真机脚本 `examples/agui_rich_tool_result_live_test.clj`。
+
+## [1.1.3] - 2026-12-16
+
+### 🐛 修复
+
+- **return-direct 不看工具成败就收尾**（Keelson 替锦书转报 2026-12-16）：声明了 `{:return-direct true}` 的工具抛异常、参数校验不过、
+  超时或被 gate 拒绝时，这一轮照样 `:completed` 收尾，打回 / 报错原文成了最终答案、模型没有下一轮重做。现在本批有任何一件
+  出错或被拒 ⇒ 照常回灌（`react/return-direct-batch?` 看 `errors` 与本批 records）。
+
+### ✨ 新增
+
+- deftool `:return-direct` 收谓词 `(fn [result] …)`：真值才收尾 —— 给「工具正常返回、内容是业务打回」那一类；谓词抛异常按未交卷。
+  `tool/return-direct-spec`、`tool-registry/return-direct-when` 读它；`return-direct-tool?` 仍是「声明了没有」。
+- `tool/end-turn`：工具成功交卷时返回它 ⇒ 写 `:loop/stop` 停回合（`:stopped-by` 可指定），宿主不必碰框架内部键。
+
+## [1.1.2] - 2026-12-16
+
+### ✨ 新增
+
+- **压缩护住这一轮的用户原话**（观澜反馈 2026-12-15）：`compaction-filter` 新增 `:keep-last-user?`（最后一条真正的用户消息永远
+  留在视图里）与 `:protect? (fn [message])`（一般形式，两者取并）。丢最老不丢被护的、摘要把它钉在摘要之后（缓存记 `:pinned`，
+  命中缓存照带）；`drop-oldest` 多一个可选 `protect?` 参数，`compact` 收 `:protect`，新增 `last-user-protector`。缺省关，旧行为不变。
+
+### 🐛 修复
+
+- （同一处）长工具循环里 `drop-oldest` 第一刀就丢掉这一轮的用户原话 —— 打开 `:keep-last-user?` 即不再发生。
+
+## [1.1.1] - 2026-12-15
+
+发布版本号补丁：`clj-agent-client 1.1.0` 的坐标在 Clojars 上已不可复用（远端无 1.1.0 工件，但重新部署会被
+不可变坐标规则拒绝），故全部模块同步升到 `1.1.1`。代码内容与 `1.1.0` 相同。
+
+## [1.1.0] - 2026-12-15
+
+工具参数校验回到 Clojure / Malli 自身的机制（TS-09～TS-13，设计 [designs/tool-schema-idiomatic.md](designs/tool-schema-idiomatic.md)）：
+强转挂在生成的 Malli schema 上、约束用 Malli 内建 schema、错误先是数据、数值认 Clojure 数值塔、强转按类型可扩展。
+规则表（下面 🐛 那条）与错误文案不变；唯一有意的行为变化是**嵌套也强转**。
+
+### 📦 发布方案
+
+- **版本号改由仓库根 `VERSION` 文件给出**（对齐锦书 / 观澜）：`build.clj`、`bb version`、`examples/release_consumer_live_test.clj`
+  都读它，缺文件或空文件构建直接报错；发版时改 `VERSION`。此前是 `1.0.<git-count>`（按提交数自动算），1.0.x 的号不再续。
+
+### ✨ 新增
+
+- **强转跟着 schema 走**（TS-09）：生成的运行时 schema 在类型节点上挂 `:decode/tool`，由命名 transformer
+  `tool-schema/tool-transformer` 执行（`m/decoder`，加载期编译一次，元数据新增 `:tool/args-decoder`）；schema 之外不再有
+  第二份强转逻辑，`[:ok x]` / `[:err r]` 元组删除。作者 `:args-schema` 可自带 `:decode/tool`，在生成的强转之后生效。
+  `tool-schema/coerce-args` 签名与返回形状不变，内部走同一条路径；新的整条调用前路径是 `tool-schema/check-args`。
+- **错误先是数据**（TS-11）：`tool/validate-args` / `tool/invoke` 的失败结果、chat-client 工具调用的 `:error`（var 工具与
+  内联 / MCP 工具）新增 `:problems` —— `[{:path [:opts :tags 0] :in-str "opts.tags[0]" :type … :value … :message "…"}]`，
+  `:type` 是 `:im.ttalk.agent.tool/missing-key` / `extra-key` / `type` / `too-long` / `exp-range` / `unsafe-float` /
+  `overflow` / `out-of-range` / `constraint` / `author`（`tool-schema/problem-types`）；`:errors`（字符串行）由它派生
+  （`tool-schema/explain->problems` / `problem->line`），形状与文案不变。`:input-examples` 不合 ⇒ 抛的 ex-info 带
+  `{:type :im.ttalk.agent/invalid-tool-args :tool 名 :problems […]}`。
+- **强转按类型可扩展**（TS-13）：多方法 `tool-schema/decode-tool-value`（按校验族 / 自定义声明类型分派），内置
+  `:int` / `:number` / `:boolean`；宿主可为自定义声明类型注册（如 `[id :uuid "…"]` ⇒ `parse-uuid`）。自定义类型的运行时 schema
+  仍是 `:any`、wire 侧类型照旧。
+
+### 🔧 行为细节
+
+- **嵌套也强转**（TS-09，原风险 R-4 消失）：`:items {:type "integer"}` 里的 `"3"`、嵌套对象里的 `"true"` 也转成声明类型；
+  嵌套强转失败与顶层同一条规则——有强转失败时只报强转失败（`opts.depth: 应为整数（实为 "1.5"）`）。外来 JSON Schema
+  （MCP / 内联工具）**仍只校验不强转**。
+- **约束是 Malli 内建 schema**（TS-10）：`[:int {:min :max}]` / `[:double {:min :max}]`、`[:string {:min :max}]`、
+  `[:sequential {:min :max} …]`、`[:re]`、`[:enum]`、`[:>]` / `[:<]`；`:fn` 只留数值等价枚举（`1` = `1.0`，带
+  `:json-schema/enum`）。生成的 schema 可内省、`malli.json-schema/transform` 可导出（往返测试钉住）。外来 schema 的
+  integer / number 节点要收 BigInteger / `3.0` / 任何数，类型节点仍是谓词、边界用 `[:>=]` / `[:<=]`。
+- **同一路径类型错时不再报约束**：原来只有数值边界这样（`:fn` 守卫），现在 pattern / 枚举 / 长度也一样——
+  `s: 应为字符串（实为 1）` 不再跟一行 `s: 应匹配 /…/（实为 1）`。
+- **数值认 Clojure 数值塔**（TS-12）：`:int` 收 BigInt（`3N`，超出 long 报「超出 64 位整数范围」）、整数值的 Ratio、
+  BigDecimal（`3.0M` → 3，`2.5M` 拒；`1E+999999999M` 按位数立刻拒）；`:number` 收它们并转 double，转出无穷报
+  「超出浮点数范围」（原来 `(double 巨大 BigInteger)` 得到 Infinity 照收）。实现换成 `parse-long` / `parse-double`（过正则闸之后）
+  / `bigdec` / `abs` / `NaN?` / `infinite?` / `clojure.math/floor`。
+- `:number` 声明的默认值也过 decoder（`:default 2` 校验时是 2.0；工具体经解构 `:or` 拿到的仍是字面量）。
+
+### 🐛 修复
+
+- **参数强转的数字串改按精确十进制算**（[feedbacks/2026-12-14-coercion-integer-forms.md](feedbacks/2026-12-14-coercion-integer-forms.md)，与 beamai 同表）：
+  `:int` 的 `"9007199254740993.0"` 原来经 `Double/parseDouble` 悄悄变成 9007199254740992，现在精确收下；`"1e3"` / `"2.5e1"` 原来被拒，
+  现在收为 1000 / 25；有小数部分的照旧拒绝、绝不截断。数字串只认 `[+-]?\d+(\.\d+)?([eE][+-]?\d+)?`（去首尾空白）——`:number` 不再收
+  Java 特有写法 `"1d"` / `"0x1p3"`；去空白后超过 400 字符报「数字过长」，|指数| > 400 报「指数超出范围」。`:int` 收到浮点只收 |x| ≤ 2^53
+  的整数值（更大的报「超出可精确表示的整数范围（±2^53），请直接给整数」——原来浮点 1e20 报「超出 64 位整数范围」）。
 
 ## [1.0.0] - 2026-12-14（工具参数 schema 1.0 与 provider 感知的 strict）
 

@@ -20,7 +20,11 @@
    支持敏感标记: {:sensitive true}
    支持只读 context: {:context true}
    支持串行标记: {:serial true}（副作用工具，批内并行时整批退化为按序执行）
-   支持直接返回: {:return-direct true}（结果即最终答案，不再回灌 LLM）
+   支持直接返回: {:return-direct true}（结果即最终答案，不再回灌 LLM）——**只在这一批都成功时**：
+     抛异常 / 参数校验不过 / 被 gate 拒绝的调用不算交卷，照常回灌让模型重来（1.1.3）。
+     业务上的「打回」（工具正常返回一句「请重做」）库看不出来 ⇒ 给谓词：
+     {:return-direct (fn [result] …)}——result 是交给模型的那个结果，真值才收尾，否则照常回灌。
+     另一条路：不标 :return-direct，成功时返回 `(end-turn r)`（见该函数）。
    支持 Malli 参数校验: {:args-schema [:map [:city :string] …]}（见下）
    支持 strict（provider 感知）: {:strict true}——provider 的 wire 层按自己的方言变换并带 `strict: true`
      （OpenAI ⇒ `:openai-strict`、Anthropic ⇒ `:anthropic-strict`，不认 strict 的 provider 不带）；
@@ -36,14 +40,17 @@
    **Malli args-schema（可选）**：声明后，经 `tool/invoke`（即 chat-client 的调用路径）
    调用工具时，先在**函数体执行之前**做**边界强转 + Malli 校验**；不合法直接把
    「哪一处、期望什么、实为什么」回给模型，函数体根本不会被调用。
-   - schema 在**命名空间加载期**编译成 validator / explainer（AOT 一致，调用期零编译开销）；
+   - schema 在**命名空间加载期**编译成 decoder / validator / explainer（AOT 一致，调用期零编译开销）；
    - 与参数声明生成的运行时 schema 用 `[:and …]` 合成（同一条 explain 流）：声明里的
      `:enum` / `:minimum` / 嵌套 `:properties` 等约束自动生效，作者 schema 只需补声明
      表达不了的约束（谓词、跨字段）；
    - 校验的是「补上 `:default` 之后的参数」，所以带默认值的参数在 schema 里照常写必填；
    - **边界强转**（1.0）：模型给的 `\"3\"` 在校验前转成 `3`，工具体拿到的是**声明类型的
-     干净值**（`:int` → long、`:number` → double、`:boolean` → boolean）。只转顶层参数，
-     嵌套对象/数组内部不深转；nil 视同未给；未知键原样保留。
+     干净值**（`:int` → long、`:number` → double、`:boolean` → boolean）。强转挂在生成的 Malli schema 上
+     （`:decode/tool`，见 `im.ttalk.agent.tool-schema`），顶层与嵌套（`:properties` / `:items`）都转；
+     nil 视同未给；未知键原样保留。作者 `:args-schema` 可自带 `:decode/tool`，在生成的强转之后生效；
+     自定义声明类型（如 `:uuid`）可注册 `tool-schema/decode-tool-value`。
+   - 失败结果除 `:errors`（字符串行）外还有 `:problems`（数据，见 `tool-schema/explain->problems`）。
    - 工具体里不要再对已声明 `:int` / `:number` 的参数做 `parse-long` 之类的防御性解析——
      拿到的已经是数值（1.0 破坏性变更，见 docs/tool-schema-design.md §6.4）。
 
@@ -231,10 +238,11 @@
   "校验工具的 wire 声明，非法即抛（deftool 加载期 / 内联工具装配期）：
    - `:strict` 只能是 nil / true / false；
    - `:wire-extra` 是 `{:anthropic map :openai map}`（只认这两个键）；
-   - `:input-examples` 是 map 的序列；每个例子交给 `validate`（`(fn [example] -> 错误行向量 | nil)`）校验，
-     不合即抛——Anthropic 对不合 input_schema 的例子回 400，早报早好；
+   - `:input-examples` 是 map 的序列；每个例子交给 `validate`（`(fn [example] -> problem 向量 | 错误行向量 | nil)`）
+     校验，不合即抛 ex-info（ex-data `{:type :im.ttalk.agent/invalid-tool-args :tool 名 :example … :errors [行]
+     :problems [problem]}`）——Anthropic 对不合 input_schema 的例子回 400，早报早好；
    - 显式 `:strict true` 又带 `:wire-extra {:anthropic {:allowed_callers …}}` ⇒ 抛（Anthropic：strict 工具不能程序化调用）。"
-  [label {:keys [strict input-examples wire-extra]} validate]
+  [label {:keys [strict input-examples wire-extra] tool-name :name} validate]
   (when-not (or (nil? strict) (boolean? strict))
     (throw (ex-info (str label " 的 :strict 只能是 true / false，实为 " (pr-str strict)) {:strict strict})))
   (when (some? wire-extra)
@@ -252,11 +260,17 @@
       (throw (ex-info (str label " 的 :input-examples 应为参数 map 的序列，实为 " (pr-str input-examples))
                       {:input-examples input-examples})))
     (doseq [[i ex] (map-indexed vector input-examples)
-            :let [errors (seq (validate ex))]
-            :when errors]
+            :let [found (seq (validate ex))]
+            :when found
+            :let [problems (when (map? (first found)) (vec found))
+                  errors (if problems (mapv ts/problem->line problems) (vec found))]]
       (throw (ex-info (str label " 的 :input-examples 第 " (inc i) " 个不合参数 schema：\n- "
                            (clojure.string/join "\n- " errors))
-                      {:example ex :errors (vec errors)})))))
+                      (cond-> {:type :im.ttalk.agent/invalid-tool-args
+                               :tool (some-> tool-name name)
+                               :example ex
+                               :errors errors}
+                        problems (assoc :problems problems)))))))
 
 ;;; ============================================================
 ;;; 参数解析
@@ -448,61 +462,47 @@
          meta (cond-> {:tool/schema (build-tool-schema fn-name description parsed wire-attrs)
                        :tool/params parsed
                        :tool/runtime-schema runtime-schema
+                       ;; 强转跟着 schema 走（I-7）：生成 schema 上的 `:decode/tool` 由命名 transformer 执行
+                       :tool/args-decoder (m/decoder runtime-schema ts/tool-transformer)
                        :tool/args-validator (m/validator runtime-schema)
                        :tool/args-explainer (m/explainer runtime-schema)
                        :tool/defaults defaults}
                 args-schema (assoc :tool/args-schema args-schema))]
      ;; wire 声明（含 :input-examples）在**加载期**校验：例子走与调用同一条路（强转 → 补默认值 → 合成 schema）
-     (check-wire-attrs! (str "工具 " (name fn-name)) wire-attrs
+     (check-wire-attrs! (str "工具 " (name fn-name)) (assoc wire-attrs :name (name fn-name))
                         (fn [example] (let [r (malli-args-check meta example)]
-                                        (when-not (:valid r) (:errors r)))))
+                                        (when-not (:valid r) (:problems r)))))
      meta)))
 
 ;;; ============================================================
 ;;; Malli args-schema：调用前校验（deftool 选项 :args-schema）
 ;;; ============================================================
 
-(defn- normalize-known
-  "已声明参数的值归一（嵌套 map 的字符串键 → keyword、`java.util.List` → vector，见 `ts/normalize-args`）：
-   嵌套属性按 keyword 键声明，直接调用方给字符串键（没过 provider 的 keyword 化）会被报「缺少必需参数: o.city」。
-   未知键原样不动（强转的约定：未知键保留，键形也不改）。"
-  [params args]
-  (let [known (into #{} (map #(keyword (clojure.core/name (:name %)))) params)]
-    (into {} (map (fn [[k v]] [k (if (contains? known k) (ts/normalize-args v) v)])) args)))
-
 (defn- malli-args-check
-  "deftool 工具（每个都有生成的运行时 schema）：**强转 → 补默认值 → 合成 schema 校验**（§3.2 §3.4）。
+  "deftool 工具（每个都有生成的运行时 schema）：**归一 → 强转（decode）→ 补默认值 → 合成 schema 校验**
+   （§3.2 §3.4，整条路径见 `ts/check-args`；decoder / validator / explainer 都是加载期编译好的）。
 
-   返回 {:valid … :errors […] :args 强转后的 map}。强转失败时不跑 schema——
-   报的是「应为整数（实为 \"3.5\"）」这种更精确的边界错误（不与其它错误混报，见 tool-test single-engine-verdict-matrix）。"
+   返回 {:valid … :errors […] :problems […] :source :malli :args 强转后的 map}。有强转失败时只报强转失败——
+   「应为整数（实为 \"3.5\"）」这种更精确的边界错误（不与其它错误混报，见 tool-test single-engine-verdict-matrix）。"
   [m args]
-  (let [{coerced :args coerce-errors :errors}
-        (ts/coerce-args (:tool/params m) (or args {}))
-        coerced (normalize-known (:tool/params m) coerced)
-        ;; 可选属性给 null ≙ 没给——顶层已由 coerce-args 丢掉，这里补上嵌套层
-        ;; （strict 下可选参数改成了可空，模型会给 null）
-        coerced (ts/strip-optional-nils (get-in m [:tool/schema :input_schema]) coerced)
-        ;; `:default nil` 是「可选、但无默认值」的惯用写法——nil 默认值不参与 merge，
-        ;; 否则会给可选条目塞进一个 nil 值，被类型 schema 误拒。
-        ;; 显式 null 已被 coerce-args 视同未给（丢掉），故直接 merge 默认值即可。
-        defaults (into {} (remove (comp nil? val)) (:tool/defaults m))
-        effective (merge defaults coerced)]
-    (cond
-      (seq coerce-errors)
-      {:valid false :errors coerce-errors :source :malli :args coerced}
-
-      ((:tool/args-validator m) effective)
-      {:valid true :errors [] :source :malli :args coerced}
-
-      :else
-      {:valid false
-       :errors (ts/explain->lines ((:tool/args-explainer m) effective))
-       :source :malli
-       :args coerced})))
+  (assoc (ts/check-args {:params (:tool/params m)
+                         :input-schema (get-in m [:tool/schema :input_schema])
+                         :decoder (:tool/args-decoder m)
+                         :validator (:tool/args-validator m)
+                         :explainer (:tool/args-explainer m)
+                         :defaults (:tool/defaults m)}
+                        (or args {}))
+         :source :malli))
 
 ;;; ============================================================
 ;;; deftool 宏
 ;;; ============================================================
+
+(defn- return-direct-form
+  "deftool 的 `:return-direct` 选项 ⇒ 写进 var 元数据的形式：true / false / nil 照布尔；
+   其余（`(fn [result] …)`、谓词符号）原样留着在加载期求值成谓词。"
+  [x]
+  (if (or (nil? x) (boolean? x)) (boolean x) x))
 
 (defmacro deftool
   "定义工具函数
@@ -532,6 +532,7 @@
    - :tool/schema    Anthropic 格式 tool schema（**加载期**构造，eval / AOT 一致）
    - :tool/params    参数定义列表
    - :tool/args-schema     Malli schema（仅当声明了 :args-schema）
+   - :tool/args-decoder    加载期编译的 Malli decoder（`:decode/tool` 强转，见 validate-args）
    - :tool/args-validator  加载期编译的 Malli validator（调用前校验，见 validate-args）
    - :tool/args-explainer  加载期编译的 Malli explainer（出错时取逐条人话）
    - :tool/sensitive 是否为敏感工具
@@ -587,7 +588,7 @@
                  ~description
                  {:tool/sensitive ~(boolean (:sensitive opts))
                   :tool/serial    ~(boolean (:serial opts))
-                  :tool/return-direct ~(boolean (:return-direct opts))
+                  :tool/return-direct ~(return-direct-form (:return-direct opts))
                   :tool/retry     ~(:retry opts)
                   :tool/timeout   ~(:timeout opts)
                   :tool/category  ~(:category opts :general)
@@ -600,7 +601,7 @@
                  ~description
                  {:tool/sensitive ~(boolean (:sensitive opts))
                   :tool/serial    ~(boolean (:serial opts))
-                  :tool/return-direct ~(boolean (:return-direct opts))
+                  :tool/return-direct ~(return-direct-form (:return-direct opts))
                   :tool/retry     ~(:retry opts)
                   :tool/timeout   ~(:timeout opts)
                   :tool/category  ~(:category opts :general)
@@ -615,7 +616,7 @@
                  ~description
                  {:tool/sensitive ~(boolean (:sensitive opts))
                   :tool/serial    ~(boolean (:serial opts))
-                  :tool/return-direct ~(boolean (:return-direct opts))
+                  :tool/return-direct ~(return-direct-form (:return-direct opts))
                   :tool/retry     ~(:retry opts)
                   :tool/timeout   ~(:timeout opts)
                   :tool/category  ~(:category opts :general)
@@ -628,7 +629,7 @@
                  ~description
                  {:tool/sensitive ~(boolean (:sensitive opts))
                   :tool/serial    ~(boolean (:serial opts))
-                  :tool/return-direct ~(boolean (:return-direct opts))
+                  :tool/return-direct ~(return-direct-form (:return-direct opts))
                   :tool/retry     ~(:retry opts)
                   :tool/timeout   ~(:timeout opts)
                   :tool/category  ~(:category opts :general)
@@ -701,7 +702,7 @@
   (boolean (:tool/serial (meta v))))
 
 (defn return-direct-tool?
-  "检查 tool function 是否声明 :return-direct（结果即最终答案，不再回灌 LLM）
+  "检查 tool function 是否声明 :return-direct（结果即最终答案，不再回灌 LLM；声明了谓词也算）
 
    参数:
    - v: var 引用
@@ -709,6 +710,22 @@
    返回: boolean"
   [v]
   (boolean (:tool/return-direct (meta v))))
+
+(defn return-direct-spec
+  "tool function 的 :return-direct 声明原样：true / false / 谓词 `(fn [result] …)`（真值才收尾）。"
+  [v]
+  (let [x (:tool/return-direct (meta v))]
+    (if (fn? x) x (boolean x))))
+
+(defn end-turn
+  "工具成功交卷、要这一轮就此收尾时的返回值：`{:result r :writes {:loop/stop {:reason r :by by}}}`。
+   react 批后看到 `:loop/stop` ⇒ `:completed`，最终答案 = `(str r)`，`:stopped-by` = by（缺省 `:tool`）。
+
+   与 `{:return-direct true}` 的分别：这里由**工具自己**按业务成败决定 —— 打回时照常返回「请重做」（或抛异常），
+   不写 `:loop/stop`，模型就有下一轮；失败 / 被拒的调用 writes 本来就不生效，所以抛异常也不会误收尾。
+   同批别的工具照常执行完、结果照常落库。"
+  ([r] (end-turn r :tool))
+  ([r by] {:result r :writes {:loop/stop {:reason r :by by}}}))
 
 (defn retry-spec
   "读取 tool function 的 :retry 声明（deftool 选项，幂等工具 opt-in）。
@@ -825,7 +842,7 @@
 
 (defn validate-args
   "调用前校验工具参数（`deftool` 工具由 `invoke` 自动执行）——**单引擎**：
-  **边界强转 → Malli schema 校验**（见 `im.ttalk.agent.tool-schema`）。
+  **边界强转（schema 上的 `:decode/tool`）→ Malli schema 校验**（见 `im.ttalk.agent.tool-schema`）。
 
    - 运行时 schema 由参数声明**生成**，声明里的 `:enum` / `:minimum` / 嵌套
      `:properties` 约束自动生效；
@@ -839,13 +856,15 @@
    - args: 参数 map
 
    返回:
-   {:valid bool :errors [string] :source :malli|:none :args map}
-   ——每处错误一行（带路径与期望）；`:args` 是**强转后**应传给工具体的参数"
+   {:valid bool :errors [string] :problems [problem] :source :malli|:none :args map}
+   ——每处错误一行（带路径与期望）；`:problems` 是同一批错误的数据形状
+   （`[{:path :in-str :type :value :message}]`，见 `tool-schema/explain->problems`），与 `:errors` 一一对应；
+   `:args` 是**强转后**应传给工具体的参数"
   [v args]
   (let [m (meta v)]
     (if (:tool/args-validator m)
       (malli-args-check m (or args {}))
-      {:valid true :errors [] :source :none :args (or args {})})))
+      {:valid true :errors [] :problems [] :source :none :args (or args {})})))
 
 (defn invoke
   "执行 tool function 并返回标准结果
@@ -857,6 +876,7 @@
 
    返回:
    {:success bool :result any :error string (:writes {k v})}
+   参数校验失败时另带 `:problems`（数据，见 `validate-args`）。
    工具返回含 :writes 的 map（{:result r :writes {k v}}）时拆出写意图，
    由批次屏障处的 reducer 折叠进共享 context（工具本身不改 context）。"
   ([v args]
@@ -865,15 +885,16 @@
    ;; 先按 schema 校验必填参数：LLM 漏传时给出明确错误，而非进入函数体以 NPE 炸出
    ;; （:default 参数不在 required 中，不受影响）。声明了 :args-schema 的工具
    ;; 在这里同时完成**边界强转**——工具体拿到的是声明类型的干净值。
-   (let [{:keys [valid errors args]} (try (validate-args v (or args {}))
+   (let [{:keys [valid errors problems args]} (try (validate-args v (or args {}))
                                           ;; 校验本身出意外（不该发生）也按「参数校验失败」回，⛔ 甩出 invoke
                                           (catch Throwable t
                                             {:valid false :errors [(str "参数校验出错: " (ex-message t))]}))]
      (if-not valid
-       {:success false
-        :error (str "参数校验失败（" (count errors) " 处）：\n- "
-                    (clojure.string/join "\n- " errors)
-                    "\n请按工具的参数 schema（含 :args-schema）修正后重试。")}
+       (cond-> {:success false
+                :error (str "参数校验失败（" (count errors) " 处）：\n- "
+                            (clojure.string/join "\n- " errors)
+                            "\n请按工具的参数 schema（含 :args-schema）修正后重试。")}
+         (seq problems) (assoc :problems problems))
        (try
          (let [f (var-get v)
                needs-ctx? (context-tool? v)

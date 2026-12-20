@@ -141,7 +141,7 @@
               :assistant (conj acc (assistant->wire m))
               :tool      (let [block {:type "tool_result"
                                       :tool_use_id (msg/tool-call-id m)
-                                      :content (msg/content m)}
+                                      :content (content->wire (msg/content m))}
                                prev (peek acc)]
                            (if (tool-result-group? prev)
                              (conj (pop acc) (update prev :content conj block))

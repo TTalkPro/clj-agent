@@ -214,3 +214,58 @@
     (ask c "wb-1" "q")
     (is (= ["wb-1" 21] @archived) "策略拿到会话 id 与压缩前的完整历史")
     (is (cp/summary-message? (first (memory/mem-get store "wb-1"))))))
+
+;;; ------------------------------------------------------------ 护住这一轮的用户原话（chartroom feedback 2026-12-15）
+
+(defn- tool-loop
+  "这一轮：用户原话一条 + n 对「调用 → 大结果」（长循环读文件的样子）。"
+  [n]
+  (into [(msg/user "原话：把霜河志里的人整理进家族树")]
+        (mapcat (fn [i] [(msg/assistant-tool-calls [(msg/tool-call (str "c" i) "read_file" {:path (str "f" i ".md")})])
+                         (msg/tool-result (str "c" i) "read_file" (apply str (repeat 3000 "文")))])
+                (range n))))
+
+(defn- has-origin? [ms] (some #(= "原话：把霜河志里的人整理进家族树" (:content %)) ms))
+
+(deftest drop-oldest-protect-test
+  (let [ms (tool-loop 8)]
+    (testing "不护 ⇒ 第一刀就丢掉原话（旧行为不变）"
+      (is (not (has-origin? (cp/drop-oldest ms 8000 {})))))
+    (testing "护住 ⇒ 原话钉在最前，调用与结果照常成对丢"
+      (let [out (cp/drop-oldest ms 8000 {} (cp/last-user-protector ms))]
+        (is (has-origin? out))
+        (is (= "原话：把霜河志里的人整理进家族树" (:content (first out))))
+        (is (< (count out) (count ms)))
+        (is (every? (set (keep #(some-> % :tool-calls first :id) out)) (keep :tool-call-id out)) "没留下孤儿结果")
+        (is (= (peek ms) (peek out)) "最近的结果还在")))))
+
+(deftest summary-pins-protected-test
+  (let [ms (tool-loop 8)
+        r (cp/compact ms 1500 {:budget (merge cp/default-budget small-budget) :est-opts {}
+                               :summarizer (constantly "读了 f0–f5")
+                               :protect (cp/last-user-protector ms)})]
+    (is (= :summary (:kind r)))
+    (is (cp/summary-message? (first (:messages r))))
+    (is (= "原话：把霜河志里的人整理进家族树" (:content (second (:messages r)))) "原话原样钉在摘要之后")
+    (is (= 1 (count (:pinned r))))))
+
+(deftest keep-last-user-filter-test
+  (doseq [[label opts] [["有摘要器" {:summarizer (constantly "读了前几份文件")}] ["没有摘要器（只丢最老）" {}]]]
+    (testing label
+      (let [sent (atom [])
+            c (cc/build-chat-client
+               {:chat-model {:chat-fn (fn [ms _] (swap! sent conj (vec ms)) (response/make-response :text "ok"))}
+                :filters [(apply cp/compaction-filter (mapcat identity (merge {:budget small-budget :keep-last-user? true} opts)))]})
+            go! (fn [ms] (cc/invoke-chat c ms {:context {:conversation-id (str "k-" label)}}))]
+        (go! (tool-loop 8))
+        (go! (tool-loop 10))
+        (is (every? has-origin? @sent) "两次请求（第二次走摘要缓存）都还看得见原话")
+        (is (every? #(< (count %) 17) @sent) "确实压过")))))
+
+(deftest keep-last-user-off-by-default-test
+  (let [sent (atom [])
+        c (cc/build-chat-client
+           {:chat-model {:chat-fn (fn [ms _] (swap! sent conj (vec ms)) (response/make-response :text "ok"))}
+            :filters [(cp/compaction-filter :budget small-budget)]})]
+    (cc/invoke-chat c (tool-loop 8) {:context {:conversation-id "k-off"}})
+    (is (not (has-origin? (first @sent))) "缺省 = 旧行为")))

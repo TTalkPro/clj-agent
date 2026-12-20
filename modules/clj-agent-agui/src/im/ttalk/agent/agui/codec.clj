@@ -44,7 +44,9 @@
    落到 `:reply` 那支就变成一个**空字符串结果**，模型据此宣布「已成功执行」
    ——拒绝在语义上被吃掉，而且是往成功的方向吃。"
   {:type "object"
-   :properties {:result {:description "这次工具调用的结果（客户端执行后回传）"}}
+   :properties {:result {:description "这次工具调用的结果（客户端执行后回传）"}
+                :content {:type "array" :items {:type "object"}
+                          :description "可选的 AG-UI InputContent 部件（如渲染出的图片），会作为这条工具结果的附加内容交给模型"}}
    :required ["result"]})
 
 (def ^:private decision-response-schema
@@ -639,7 +641,7 @@
   ([agent-ids] (run-info agent-ids nil))
   ([agent-ids {:keys [version descriptions capabilities open-generative-ui? a2ui?
                       suggestions? threads? thread-endpoints multimodal parallel-tools?
-                      max-iterations state? approve-with-edits?]}]
+                      max-iterations state? approve-with-edits? tool-result-modalities]}]
    (cond->
     {:version (or version "clj-agent-agui/0.3")
      :mode "sse"
@@ -649,45 +651,51 @@
                                :className "CljAgent"
                                :description (get descriptions id "")
                                :capabilities
-                               (cond-> (or capabilities
-                                           (cond->
-                                            {:humanInTheLoop (cond-> {:supported true
-                                                                      :approvals true
-                                                                      :interrupts true}
-                                                               approve-with-edits?
-                                                               (assoc :approveWithEdits true))
-                                             ;; AG-UI 的出口就是 SSE，token 逐个发
-                                             ;; ——这一格是本层的事实，与模型无关
-                                             :transport {:streaming true}
-                                             :tools
-                                             {:supported true
-                                              ;; `RunAgentInput.tools` 里的前端工具
-                                              ;; 我们认（`agui-tools/frontend-tool`）
-                                              :clientProvided true
-                                              ;; **取决于装配时注入的 ToolCallingManager**：
-                                              ;; 缺省引擎（Sequential）全程内联，是串行；
-                                              ;; 要并行得注入 `virtual-thread-tool-calling-manager`。
-                                              ;; 不传即 false —— 缺省构建下那就是实情
-                                              :parallelCalls (boolean parallel-tools?)}
-                                             ;; 我们发 REASONING_* 一族（`:reasoning/started`
-                                             ;; → `:message/thinking` → `:reasoning/ended`）。
-                                             ;; **读作「模型出思考我们就送到」，不是
-                                             ;; 「模型一定有思考」**——后者本层判不了，
-                                             ;; 同 `multimodal` 那一格的分工
-                                             :reasoning {:supported true :streaming true}}
-                                             ;; 共享状态：**装了写状态的工具才报**
-                                             ;; （`agui.tools/state-tools`，runtime 的
-                                             ;; `:state-tools?` 开关）。读面
-                                             ;; （`/threads/:id/state`）一直都在，但
-                                             ;; 没有写的那一半，这一格报 true 就是
-                                             ;; 谎报——模型根本写不动
-                                             state?
-                                             (assoc :state {:snapshots true :deltas true})
-                                             ;; 循环上限：装配方传，别在这儿抄一份缺省值
-                                             ;; （`simple-agent/default-max-iterations`）
-                                             max-iterations
-                                             (assoc :execution {:maxIterations max-iterations})))
-                                 multimodal (assoc :multimodal multimodal))}]))
+                               (let [caps (cond->
+                                           {:humanInTheLoop (cond-> {:supported true
+                                                                     :approvals true
+                                                                     :interrupts true}
+                                                              approve-with-edits?
+                                                              (assoc :approveWithEdits true))
+                                            ;; AG-UI 的出口就是 SSE，token 逐个发
+                                            ;; ——这一格是本层的事实，与模型无关
+                                            :transport {:streaming true}
+                                            :tools
+                                            {:supported true
+                                             ;; `RunAgentInput.tools` 里的前端工具
+                                             ;; 我们认（`agui-tools/frontend-tool`）
+                                             :clientProvided true
+                                             ;; **取决于装配时注入的 ToolCallingManager**：
+                                             ;; 缺省引擎（Sequential）全程内联，是串行；
+                                             ;; 要并行得注入 `virtual-thread-tool-calling-manager`。
+                                             ;; 不传即 false —— 缺省构建下那就是实情
+                                             :parallelCalls (boolean parallel-tools?)}
+                                            ;; 我们发 REASONING_* 一族（`:reasoning/started`
+                                            ;; → `:message/thinking` → `:reasoning/ended`）。
+                                            ;; **读作「模型出思考我们就送到」，不是
+                                            ;; 「模型一定有思考」**——后者本层判不了，
+                                            ;; 同 `multimodal` 那一格的分工
+                                            :reasoning {:supported true :streaming true}}
+                                            ;; 共享状态：**装了写状态的工具才报**
+                                            ;; （`agui.tools/state-tools`，runtime 的
+                                            ;; `:state-tools?` 开关）。读面
+                                            ;; （`/threads/:id/state`）一直都在，但
+                                            ;; 没有写的那一半，这一格报 true 就是
+                                            ;; 谎报——模型根本写不动
+                                            state?
+                                            (assoc :state {:snapshots true :deltas true})
+                                            ;; 循环上限：装配方传，别在这儿抄一份缺省值
+                                            ;; （`simple-agent/default-max-iterations`）
+                                            max-iterations
+                                            (assoc :execution {:maxIterations max-iterations}))]
+                                 ;; AG-UI 标准类目没有「工具结果模态」；放 custom 扩展。
+                                 ;; 读不到就按不能带图，前端工具结果只回文字（向后兼容）。
+                                 ;; 装配方整份传 capabilities 时尊重它的接管——那一格由它自己写。
+                                 (cond-> (or capabilities caps)
+                                   (nil? capabilities)
+                                   (assoc :custom {:toolResultModalities
+                                                   (vec (or tool-result-modalities ["image"]))})
+                                   multimodal (assoc :multimodal multimodal)))}]))
                    agent-ids)
      :audioFileTranscriptionEnabled false
      ;; 报 true 客户端才会走 `/suggest` 那条无状态路；报 false（或不报）它就把

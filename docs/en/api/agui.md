@@ -68,3 +68,36 @@ terminal `:run/cancelled` event is the authoritative signal.
 History is server-authoritative. The client-supplied `messages` array is used only
 for the final user input; the runtime must not replace persisted server history
 with client state.
+
+## Multimodal frontend tool results
+
+A frontend tool can attach media (for example a rendered image) to its result.
+The resume payload accepts an optional `content` field next to `result`, using the
+same AG-UI `InputContent` array shape as user-message attachments:
+
+```json
+{"interruptId": "…", "status": "resolved",
+ "payload": {
+   "result": "### Findings\n- error text-overflow [astro] …",
+   "content": [
+     {"type": "image",
+      "source": {"type": "data", "value": "<base64>", "mimeType": "image/png"}}]}}
+```
+
+- Assembly order is `result` (as a text part) first, then the `content` parts; the
+  whole thing becomes one neutral tool message. Without `content`, behavior is
+  byte-for-byte unchanged, and a plain JSON-array result is never mistaken for
+  parts.
+- Wire translation per provider: Anthropic `tool_result.content` uses the standard
+  content translation (image/PDF; audio/video raise `:validation-error`). OpenAI
+  Chat keeps only text in the tool message and appends one synthetic user message
+  after the whole run of consecutive tool messages (wire-only, never stored in
+  neutral history). OpenAI Responses sends `input_text` / `input_image` items
+  natively in `function_call_output.output`.
+- `/info` reports `custom.toolResultModalities` (default `["image"]`) so clients
+  know whether tool results can carry media; hosts that pass a full `:capabilities`
+  map keep their takeover semantics.
+- Optional `im.ttalk.agent.filter.image-retention` filter (`{:keep-last n
+  :tools #{…}}`, default off) keeps only the last n images across matching tool
+  results and replaces older ones with `"[image from round k omitted]"` — it edits
+  the send view only, never the stored history.

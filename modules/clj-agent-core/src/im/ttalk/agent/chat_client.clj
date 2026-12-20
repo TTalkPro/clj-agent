@@ -202,17 +202,20 @@
                  ;; 可选属性给 null ≙ 没给（任意层）：strict 下可选参数改成了可空，模型会给 null，
                  ;; 外部 server 按原 schema 校验会拒——先去掉再校验、再交给 handler
                  (let [args (ts/strip-optional-nils (:input-schema tmeta) (or (:args req) {}))]
-                 (if-let [lines (when-let [explain (:args-explainer tmeta)]
-                                 ;; 参数先归一（字符串键 → keyword、List → vector）再校验：schema 那侧已是 keyword 键
-                                 ;; （ts/json-schema->malli）；handler 收到的仍是原参数
-                                 (-> (explain (ts/normalize-args args))
-                                     ts/explain->lines
-                                     seq))]
-                   {:result (str "错误: 参数校验失败（" (count lines) " 处）：\n- "
-                                 (clojure.string/join "\n- " lines)
-                                 "\n请按工具的参数 schema 修正后重试。")
-                    :error  {:class :semantic
-                             :message (clojure.string/join "; " lines)}}
+                 (if-let [problems (when-let [explain (:args-explainer tmeta)]
+                                    ;; 参数先归一（字符串键 → keyword、List → vector）再校验：schema 那侧已是 keyword 键
+                                    ;; （ts/json-schema->malli）；handler 收到的仍是原参数
+                                    (-> (explain (ts/normalize-args args))
+                                        ts/explain->problems
+                                        seq))]
+                   (let [lines (mapv ts/problem->line problems)]
+                     {:result (str "错误: 参数校验失败（" (count lines) " 处）：\n- "
+                                   (clojure.string/join "\n- " lines)
+                                   "\n请按工具的参数 schema 修正后重试。")
+                      ;; 错误先是数据（TS-11）：:problems 与 :message 里的行一一对应
+                      :error  {:class :semantic
+                               :message (clojure.string/join "; " lines)
+                               :problems (vec problems)}})
                    (try
                      (let [raw (inline-handler args (:context req))
                          [res writes] (if (and (map? raw) (contains? raw :writes))
@@ -241,8 +244,10 @@
                        (cond-> {:result (:result exec)}
                          (:writes exec) (assoc :writes (:writes exec)))
                        {:result (str "错误: " (:error exec))
-                        :error  {:class (or (:error-class exec) :semantic)
-                                 :message (:error exec)}})))))
+                        :error  (cond-> {:class (or (:error-class exec) :semantic)
+                                         :message (:error exec)}
+                                  ;; 参数校验失败：problems 数据一并带上（TS-11）
+                                  (:problems exec) (assoc :problems (:problems exec)))})))))
         terminal (fn [req] (exec-with-timeout t-ms #(body req)))
         chain ((:tool (filters/filter-hooks chat-client)) terminal)
         out   (chain {:function func-def :args args :context context})]

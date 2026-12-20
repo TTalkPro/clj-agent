@@ -289,6 +289,9 @@
         (is (re-find #"客户端执行" (:reason i)))
         (is (= ["result"] (get-in i [:responseSchema :required])))
         (is (nil? (get-in i [:responseSchema :properties :decision])) "别给 decision 枚举误导")
+        (is (= "array" (get-in i [:responseSchema :properties :content :type]))
+            "可选 content：AG-UI InputContent 数组（工具结果带图，designs/agui-rich-tool-results.md §二）")
+        (is (nil? (get (get-in i [:responseSchema :properties :content]) :required)))
         (is (= "frontend-tool" (get-in i [:metadata :kind])))))
 
     (testing "真审批：措辞与 decision 枚举照旧，kind 标 approval（既有客户端不受影响）"
@@ -353,6 +356,22 @@
                                       [:agents "default" :capabilities :execution]))))
 
   (testing "装配方整份传 :capabilities 就整份接管（既有语义没变）"
+    (let [caps (get-in (codec/run-info ["default"] {:capabilities {:自定义 true}})
+                       [:agents "default" :capabilities])]
+      (is (= {:自定义 true} caps)))))
+
+(deftest tool-result-modalities-capability-test
+  (testing "缺省报 [\"image\"]——前端工具结果能带图是本层事实（RT-05）"
+    (is (= ["image"]
+           (get-in (codec/run-info ["default"])
+                   [:agents "default" :capabilities :custom :toolResultModalities]))))
+
+  (testing "装配方可以改这一格的值"
+    (is (= ["image" "pdf"]
+           (get-in (codec/run-info ["default"] {:tool-result-modalities ["image" "pdf"]})
+                   [:agents "default" :capabilities :custom :toolResultModalities]))))
+
+  (testing "装配方整份传 capabilities 时不越权加 custom——那一格由它自己写"
     (let [caps (get-in (codec/run-info ["default"] {:capabilities {:自定义 true}})
                        [:agents "default" :capabilities])]
       (is (= {:自定义 true} caps)))))

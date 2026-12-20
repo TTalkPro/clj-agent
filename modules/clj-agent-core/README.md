@@ -66,7 +66,7 @@ core 对记忆与循环零感知。
 | `im.ttalk.agent.context` | Context 状态管理 |
 | `im.ttalk.agent.streaming` | 流式取消令牌 |
 | `im.ttalk.agent.tokens` | token 粗估（压缩 / 截断 / 审阅证据预算共用口径，零依赖） |
-| `im.ttalk.agent.tool-schema` | 参数声明的运行时投影：params→Malli schema 生成器 + 边界强转（`"3"`→`3`）+ explain→人话 formatter + 外来 JSON Schema 的 fail-open 编译桥（MCP/内联工具，见 `docs/tool-schema-design.md` §3 §5） |
+| `im.ttalk.agent.tool-schema` | 参数声明的运行时投影：params→Malli schema 生成器（约束用 Malli 内建 schema）+ 边界强转（`"3"`→`3`，挂在 schema 上的 `:decode/tool`，顶层与嵌套都转；按类型可扩展的 `decode-tool-value`）+ explain→`:problems`（数据）→人话 + 外来 JSON Schema 的 fail-open 编译桥（MCP/内联工具，只校验不强转；见 `docs/tool-schema-design.md` §3 §5、`designs/tool-schema-idiomatic.md`） |
 | `im.ttalk.agent.tool-dialect` | wire 方言层（纯函数 JSON→JSON）：`:default` / `:openai-strict`（`additionalProperties:false` 铺满、`required` 全量且可选改可空、`oneOf→anyOf`、`allOf` 合并、`$ref` unravel、不支持的关键字进 description + 节点/深度加固）/ `:anthropic-strict`（required 不动、不支持的约束进 description）/ `:gemini`（type 大写、nullable）；provider wire 层用的 `plan-strict`（逐工具 strict / 降级）与 `strict-limits`；不参与校验（见 `docs/tool-schema-design.md` §4、`designs/tool-schema-wire.md`） |
 
 **对齐 Spring AI 2.0 Advisor 的内置 filter（各自独立命名空间）**
@@ -215,7 +215,8 @@ chat-client 只提供两个原语（均经 filter 洋葱链）；**工具调用�
 ;; 生成的 metadata: :tool/schema :tool/params :tool/sensitive :tool/context
 ;;                  :tool/tags :tool/category :tool/serial :tool/retry
 ;;                  :tool/return-direct :tool/function
-;;                  :tool/args-schema :tool/args-validator :tool/args-explainer（声明时）
+;;                  :tool/runtime-schema :tool/args-decoder :tool/args-validator :tool/args-explainer
+;;                  :tool/args-schema（声明时）
 ;;
 ;; schema 在**命名空间加载期**构造（不是常量）：AOT 编译会把常量 map 重建
 ;; （>8 键即 PersistentHashMap），参数声明顺序会丢；加载期构造则 eval 与
@@ -266,18 +267,45 @@ chat-client 只提供两个原语（均经 filter 洋葱链）；**工具调用�
 
 (tool/invoke #'book-flight {:city "123" :days "3"})
 ;; => {:success false
-;;     :error "参数校验失败（2 处）：\n- city: should match regex（实为 \"123\"）\n- days: should be an integer（实为 \"3\"）\n请按工具的 args-schema 修正后重试。"}
+;;     :error "参数校验失败（1 处）：\n- city: should match regex（实为 \"123\"）\n请按工具的参数 schema（含 :args-schema）修正后重试。"
+;;     :problems [{:path [:city] :in-str "city" :type :im.ttalk.agent.tool/author
+;;                 :value "123" :message "should match regex"}]}
+;; :days "3" 先强转成 3，过了
 ```
 
-- **加载期编译**：schema 在命名空间加载时编译成 validator / explainer（AOT 一致，调用期零开销）；
-  非法 schema 当场抛。
-- **与参数声明是 AND**：Malli 通过后仍跑参数声明里的 `:enum` / `:minimum` / 嵌套 `:properties`
-  约束；Malli 失败则只报 Malli 的错（带值、更精确）。
+- **加载期编译**：生成 schema 与作者 schema `[:and …]` 合成后，在命名空间加载时编译成
+  decoder / validator / explainer（AOT 一致，调用期零开销）；非法 schema 当场抛。
+- **与参数声明是 AND**：参数声明里的 `:enum` / `:minimum` / 嵌套 `:properties` 约束自动生成进运行时 schema，
+  作者 schema 只补声明表达不了的（谓词、跨字段），不能放宽声明。
+- **边界强转**（1.0；2026-12-15 起挂在 schema 上、嵌套也转）：`:int` → Long、`:number` → Double、`:boolean` → boolean，
+  顶层与嵌套（`:properties` / `:items`）都转；有强转失败时只报强转失败。作者 schema 看到的是强转后的值；
+  作者 schema 也可自带 `:decode/tool`（在生成的强转之后生效）。自定义声明类型可注册强转：
+
+  ```clojure
+  (defmethod tool-schema/decode-tool-value :uuid [_ v]
+    (or (when (string? v) (parse-uuid v)) v))   ;; 转不了就原样返回，交给 schema 报错
+  ```
 - **校验的是补上 `:default` 之后的参数**：带默认值的参数在 schema 里照常写必填即可。
-  只校验、不改写——工具体收到的仍是模型给的原始 args。
-- **严格模式**：Malli 不做 JSON 宽容转换（`"3"` 就是字符串）。JSON 的整数是 Long、小数是
-  Double，浮点参数请写 `:number`（或 `[:or :int :double]`），不要写 `:double`。
-- 只对 var 工具生效；内联工具（`delegate-tool` 等 map 形式）暂不校验。
+- 内联工具（`delegate-tool` / MCP / A2A 等 map 形式）的 JSON Schema 经 fail-open 桥（`tool-schema/json-schema->malli`）
+  校验，**只校验不强转**，handler 收到原参数。
+
+#### 校验失败的数据形状：`:problems`
+
+`tool/validate-args` / `tool/invoke` 的失败结果、chat-client 工具调用结果的 `:error`（var 与内联工具）都带
+`:problems`——与 `:errors` / 错误文本里的行**一一对应**（行由它派生，`tool-schema/problem->line`）：
+
+```clojure
+[{:path   [:opts :tags 0]                    ;; 值路径（Malli 的 :in）
+  :in-str "opts.tags[0]"                     ;; 渲染好的路径
+  :type   :im.ttalk.agent.tool/type          ;; 见下
+  :value  1                                  ;; 原值；pr-str 超 200 字 ⇒ 截断文本 + :truncated? true
+  :message "应为字符串"}]                     ;; 随 schema 走的消息（作者 schema 回落 Malli 英文）
+```
+
+`:type`（`tool-schema/problem-types`，命名空间 `im.ttalk.agent.tool`）：`missing-key` / `extra-key` / `type` /
+强转失败的细分 `too-long` / `exp-range` / `unsafe-float` / `overflow` / `out-of-range` / `constraint`（声明里的约束）/
+`author`（作者 `:args-schema`）。`:input-examples` 不合时抛的 ex-info 带
+`{:type :im.ttalk.agent/invalid-tool-args :tool 名 :errors […] :problems […]}`。
 
 ### Filter API（洋葱式 around，对标 Spring AI 2.0 Advisor）
 

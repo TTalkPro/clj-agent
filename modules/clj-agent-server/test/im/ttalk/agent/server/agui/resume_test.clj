@@ -4,6 +4,7 @@
   (:require [cheshire.core :as json]
             [clojure.test :refer [deftest is testing]]
             [im.ttalk.agent.agui.registry :as registry]
+            [im.ttalk.agent.model.content :as content]
             [im.ttalk.agent.server.agui.support :as s :refer [with-agui]]))
 
 (set! *warn-on-reflection* true)
@@ -48,3 +49,47 @@
       (is (= "no_pending_interrupt" (get-in r [:json :error]))))
     (is (= 400 (:status (s/post! c "agent/keel/run" (json/generate-string {:threadId "t" :runId "r" :resume {}}))))
         "resume 不是数组 ⇒ RunAgentInput 校验就回 400")))
+
+;; 续跑照常带本次请求声明的前端工具（feedbacks/2026-12-17-resume-drops-frontend-tools）：
+;; 「检查 → 改 → 再检查」的第二轮还要能调同一把前端工具，并且挂起仍被认成前端工具而不是审批。
+(deftest resume-keeps-frontend-tools
+  (let [p (s/provider [(s/tool-call "tc-1" "confirm" {}) (s/tool-call "tc-2" "confirm" {}) (s/text "两次都确认了")])]
+    (with-agui [c (s/start (registry/registry [(s/entry "keel" p)]))]
+      (let [iid-1 (get-in (peek (:events (s/sse! c "agent/keel/run" (run-body "r-1"))))
+                          [:outcome :interrupts 0 :id])
+            evs-2 (:events (s/sse! c "agent/keel/run"
+                                   (run-body "r-2" {:resume [{:interruptId iid-1 :status "resolved"
+                                                             :payload {:result "第一次"}}]})))
+            fin-2 (peek evs-2)
+            itr-2 (get-in fin-2 [:outcome :interrupts 0])]
+        (testing "① 续跑那一轮模型手上有前端工具 ⇒ 第二次调用照常挂起"
+          (is (= "interrupt" (get-in fin-2 [:outcome :type])))
+          (is (= "tc-2" (:id itr-2)))
+          (is (= "frontend-tool" (get-in itr-2 [:metadata :kind])))
+          "挂起分类靠的也是这份工具列表：少了它会被报成审批")
+        (testing "② provider 前两轮收到的工具列表都含前端工具"
+          (is (= [["confirm"] ["confirm"]] (vec (take 2 @(:tool-sets p))))))
+        (testing "③ 第三次 resume 收尾"
+          (let [evs-3 (:events (s/sse! c "agent/keel/run"
+                                      (run-body "r-3" {:resume [{:interruptId (:id itr-2) :status "resolved"
+                                                                :payload {:result "第二次"}}]})))]
+            (is (nil? (:outcome (peek evs-3))))
+            (is (= "RUN_FINISHED" (:type (peek evs-3))))
+            (is (some #(= "两次都确认了" (:delta %)) evs-3))))))))
+
+(deftest frontend-tool-result-with-image
+  (let [p (s/provider [(s/tool-call "tc-1" "confirm" {}) (s/text "看到了")])]
+    (with-agui [c (s/start (registry/registry [(s/entry "keel" p)]))]
+      (let [evs (:events (s/sse! c "agent/keel/run" (run-body "r-1")))
+            iid (get-in (peek evs) [:outcome :interrupts 0 :id])
+            resume [{:interruptId iid :status "resolved"
+                     :payload {:result "### Findings"
+                               :content [{:type "image"
+                                          :source {:type "data" :value "QUJD" :mimeType "image/png"}}]}}]
+            evs2 (:events (s/sse! c "agent/keel/run" (run-body "r-2" {:resume resume})))]
+        (is (= "RUN_FINISHED" (:type (peek evs2))))
+        (let [tool-msg (last (mapcat #(filter (fn [m] (contains? #{:tool "tool"} (:role m))) %) @(:asked p)))]
+          (is (= "### Findings" (content/text-of (:content tool-msg)))
+              "result 文本在前")
+          (is (= 1 (count (filter content/image? (:content tool-msg))))
+              "content 里的图跟着进了同一条 tool 消息"))))))

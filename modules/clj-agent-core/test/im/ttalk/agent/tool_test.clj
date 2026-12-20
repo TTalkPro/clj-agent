@@ -6,7 +6,8 @@
             [clojure.string :as str]
             [clojure.test :refer [deftest testing is]]
             [malli.core :as m]
-            [im.ttalk.agent.tool :as tool :refer [deftool]]))
+            [im.ttalk.agent.tool :as tool :refer [deftool]]
+            [im.ttalk.agent.tool-schema :as ts]))
 
 (deftool round-num
   "舍入到指定精度"
@@ -426,13 +427,21 @@
                                       :labels ["ab"] :opts {:depth 1} :flag nil})]
       (is success)
       (is (false? (:flag (read-string result))))))
-  (testing "已知差异（R-4）：嵌套不深转——数组里的数字字符串仍按声明类型拒"
+  (testing "嵌套也强转（TS-09，原 R-4 消失）：嵌套对象里的数字字符串转成声明类型"
+    (let [{:keys [success result error]} (tool/invoke
+                                           #'matrix-tool
+                                           {:mode "fast" :count 3 :ratio 0.5 :code "ABC"
+                                            :labels ["ab"] :opts {:depth "1"} :flag true})]
+      (is success error)
+      (is (= {:depth 1} (:opts (read-string result))))))
+  (testing "嵌套强转失败同样只报强转失败（与顶层同一条规则）"
     (let [{:keys [success error]} (tool/invoke
                                     #'matrix-tool
-                                    {:mode "fast" :count 3 :code "ABC"
-                                     :labels ["ab"] :opts {:depth "1"} :flag true})]
+                                    {:mode "medium" :count 3 :code "ABC"
+                                     :labels ["ab"] :opts {:depth "1.5"} :flag true})]
       (is (false? success))
-      (is (re-find #"缺少必需参数: opts\.depth|opts\.depth: 应为整数（实为 \"1\"）" error)))))
+      (is (re-find #"opts\.depth: 应为整数（实为 \"1\.5\"）" error))
+      (is (not (re-find #"mode|ratio" error))))))
 
 ;;; ============================================================
 ;;; 2026-12-13：嵌套字符串键、超大整数不抛
@@ -452,6 +461,71 @@
 
 (deftest huge-int-does-not-escape-invoke
   (testing "超出 64 位的整数 ⇒ 参数校验失败，⛔ 抛 IllegalArgumentException"
+    (doseq [v [(.pow (biginteger 2) 70) "99999999999999999999"]]
+      (let [r (tool/invoke #'nested-city {:o {:city "x"} :n v})]
+        (is (false? (:success r)))
+        (is (re-find #"n: 超出 64 位整数范围" (:error r)) (pr-str v)))))
+  (testing "浮点 1e20：超过 2^53 的浮点不收（解码时可能已丢精度），同样不抛"
     (let [r (tool/invoke #'nested-city {:o {:city "x"} :n 1e20})]
       (is (false? (:success r)))
-      (is (re-find #"n: 超出 64 位整数范围" (:error r))))))
+      (is (re-find #"n: 超出可精确表示的整数范围" (:error r))))))
+
+;;; ============================================================
+;;; TS-09～TS-13：嵌套强转、:problems、按类型可扩展
+;;; ============================================================
+
+(deftool nested-coerce
+  "嵌套强转"
+  [[ids :array "编号" :items {:type "integer"}]
+   [o :object "选项" :properties {:on {:type "boolean"} :w {:type "number"}} :required ["on"]]]
+  (pr-str {:ids ids :o o}))
+
+(deftest nested-values-reach-body-coerced
+  (let [{:keys [valid args]} (tool/validate-args #'nested-coerce {:ids ["3" 4.0 "1e2"] :o {"on" "true" :w "2.5"}})]
+    (is valid)
+    (is (= {:ids [3 4 100] :o {:on true :w 2.5}} args))
+    (is (every? #(instance? Long %) (:ids args))))
+  (is (= {:ids [3] :o {:on false}}
+         (read-string (:result (tool/invoke #'nested-coerce {:ids ["3"] :o {:on "false"}}))))))
+
+(deftest invoke-failure-carries-problems
+  (let [args {:mode "medium" :count 11 :ratio 0 :code "abcd" :labels ["a" "bb" "cc" "dd"] :opts {}}
+        r (tool/invoke #'matrix-tool args)
+        {:keys [errors problems]} (tool/validate-args #'matrix-tool args)]
+    (is (false? (:success r)))
+    (is (= problems (:problems r)))
+    (is (= #{::tool/constraint ::tool/missing-key} (set (map :type problems))))
+    (testing ":errors 行由 :problems 派生、一一对应；错误文本照旧"
+      (is (= errors (mapv ts/problem->line problems)))
+      (is (str/includes? (:error r) (str "参数校验失败（" (count problems) " 处）"))))
+    (testing "成功时没有 :problems"
+      (is (not (contains? (tool/invoke #'needs-city {:city "x"}) :problems))))))
+
+(deftest input-examples-throw-invalid-tool-args
+  (let [t (try (tool/tool-meta :bad-ex "x" '[[n :int "n" :minimum 1]] nil nil {:input-examples [{:n 0}]})
+               nil
+               (catch clojure.lang.ExceptionInfo e e))
+        d (ex-data t)]
+    (is (= :im.ttalk.agent/invalid-tool-args (:type d)))
+    (is (= "bad-ex" (:tool d)))
+    (is (= ["n: 应 ≥ 1（实为 0）"] (:errors d)))
+    (is (= [::tool/constraint] (mapv :type (:problems d))))))
+
+;; TS-13：宿主为自定义声明类型注册 decoder（测试里注册 :uuid）
+(defmethod ts/decode-tool-value :uuid [_ v]
+  (or (when (string? v) (parse-uuid v)) v))
+
+(deftool find-by-id
+  "按编号查"
+  [[id :uuid "编号"]]
+  (str (class id)))
+
+(deftest custom-type-decoder
+  (let [u "123e4567-e89b-12d3-a456-426614174000"]
+    (testing "注册了 decoder 的自定义类型：字符串被转成 java.util.UUID"
+      (is (= (parse-uuid u) (:id (:args (tool/validate-args #'find-by-id {:id u})))))
+      (is (= "class java.util.UUID" (:result (tool/invoke #'find-by-id {:id u})))))
+    (testing "转不了就原样留着（自定义类型不猜校验，运行时 schema 是 :any）"
+      (is (= "not-a-uuid" (:id (:args (tool/validate-args #'find-by-id {:id "not-a-uuid"}))))))
+    (testing "wire 侧类型按现有映射（未知类型发 string），不在本轮扩展"
+      (is (= "string" (get-in (tool/get-schema #'find-by-id) [:input_schema :properties :id :type]))))))

@@ -26,11 +26,12 @@
   (let [[old _] (swap-vals! responses #(if (seq %) (rest %) %))]
     (or (first old) default)))
 
-(defrecord ScriptedProvider [responses default asked chunk-size]
+(defrecord ScriptedProvider [responses default asked chunk-size tool-sets]
   model/ILLMProvider
   (provider-name [_] :scripted)
   (call-llm [_ _config messages _tools]
     (swap! asked conj (vec messages))
+    (swap! tool-sets conj (mapv (comp str :name) _tools))
     (let [r (next-response! responses default)] (if (fn? r) (r (fn [_])) r)))
   (extract-tool-calls [_ response] (:tool-calls response))
   (extract-text [_ response] (:text response))
@@ -39,6 +40,7 @@
   (supports-stream? [_] true)
   (call-llm-stream [_ _config messages _tools on-token]
     (swap! asked conj (vec messages))
+    (swap! tool-sets conj (mapv (comp str :name) _tools))
     (let [r (next-response! responses default)]
       (if (fn? r)
         (r on-token)
@@ -49,10 +51,11 @@
 
 (defn provider
   "按顺序回 `responses`（{:text …} / {:tool-calls [{:id :name :args}]} / (fn [on-token] response)）；用完了回 `:default`。
-   `:chunk-size` 流式分块（缺省一整块）。`(:asked p)` 记下每一轮收到的消息。"
+   `:chunk-size` 流式分块（缺省一整块）。`(:asked p)` 记下每一轮收到的消息；
+   `(:tool-sets p)` 记下每一轮收到的工具名（字符串向量）。"
   ([responses] (provider responses nil))
   ([responses {:keys [default chunk-size]}]
-   (->ScriptedProvider (atom (seq responses)) (or default {:text ""}) (atom []) (or chunk-size 100000))))
+   (->ScriptedProvider (atom (seq responses)) (or default {:text ""}) (atom []) (or chunk-size 100000) (atom []))))
 
 (defn text [s] {:text s})
 

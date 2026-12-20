@@ -49,13 +49,13 @@
 (def ^:private this-file (.getAbsolutePath (io/file *file*)))
 
 (defn- release-version
-  "与 build.clj 同一套：0.4.<git-count-revs>。"
+  "与 build.clj 同一套：仓库根 VERSION 文件（本文件在 examples/ 下，根在上一级）。"
   []
-  (let [{:keys [exit out]} (shell/sh "git" "rev-list" "HEAD" "--count")]
-    (when-not (zero? exit)
-      (println "拿不到 git rev count——本脚本要在仓库里跑")
+  (let [f (io/file (.getParentFile (.getParentFile (io/file this-file))) "VERSION")]
+    (when-not (.exists f)
+      (println "找不到仓库根 VERSION——本脚本要在仓库里跑")
       (System/exit 1))
-    (str "0.4." (str/trim out))))
+    (str/trim (slurp f))))
 
 (defn- m2-jar [artifact version]
   (io/file (System/getProperty "user.home") ".m2" "repository" "im" "ttalk"

@@ -41,7 +41,8 @@
 
    来源：chat-model 归一化时经可选协议 model/IReplayableResponse 抽取，
    由 filter/memory 的 response->neutral 挂上来。
-   动机与实测代价见 docs/provider-variant-design.md（不回传：正确率 100%→82.5%）。")
+   动机与实测代价见 docs/provider-variant-design.md（不回传：正确率 100%→82.5%）。"
+  (:require [im.ttalk.agent.model.content :as mc]))
 
 (set! *warn-on-reflection* true)
 
@@ -111,19 +112,25 @@
    参数：
    - tool-call-id: 关联的工具调用 ID
    - name:         工具名（字符串或 keyword）
-   - content:      结果内容（非字符串会 pr-str）
+   - content:      结果内容（字符串；或中立部件向量；其余非字符串 pr-str）
    - writes:       (可选) 该工具对状态槽的写意图 {k v}——event-sourcing
                    元数据：只进历史存储，不发给 LLM（wire 层构造时天然剥落）。
                    见 docs/agent-loop-concurrency-design.md §12.4
 
-   返回：{:role :tool :tool-call-id :name :content (:writes)}"
-  ([tool-call-id name content]
-   (tool-result tool-call-id name content nil))
-  ([tool-call-id name content writes]
+   返回：{:role :tool :tool-call-id :name :content (:writes)}
+
+   `content` 是**中立部件向量**（`model.content/parts?`）时原样保存——前端工具结果
+   可以带图；其余非字符串仍按 EDN 打平（既有调用方不受影响）。"
+  ([tool-call-id name c]
+   (tool-result tool-call-id name c nil))
+  ([tool-call-id name c writes]
    (cond-> {:role :tool
             :tool-call-id tool-call-id
             :name (if (keyword? name) (clojure.core/name name) (str name))
-            :content (if (string? content) content (pr-str content))}
+            :content (cond
+                       (string? c) c
+                       (mc/parts? c) (vec c)
+                       :else (pr-str c))}
      (seq writes) (assoc :writes writes))))
 
 ;;; ============================================================

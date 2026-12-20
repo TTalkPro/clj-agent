@@ -28,6 +28,7 @@
   (:require [im.ttalk.agent.agui.emit :as emit]
             [im.ttalk.agent.agui.event :as event]
             [im.ttalk.agent.agui.event-store :as es]
+            [im.ttalk.agent.agui.codec :as codec]
             [im.ttalk.agent.agui.subagent :as subagent]
             [im.ttalk.agent.agui.tools :as agui-tools]
             [im.ttalk.agent.filter :as flt]
@@ -257,6 +258,15 @@
                                      :message (or (ex-message throwable) (str throwable))})))}
     :run/cancelled {:text (:text result) :tool-calls-made (:tool-calls-made result)}
     {:text (:text result) :tool-calls-made (:tool-calls-made result)}))
+
+(defn- resume-payload
+  "resume 载荷里的可选 `:content` 是 AG-UI InputContent 数组——进引擎前先翻成
+   中立部件。**没有它时行为逐字不变**；不是数组就当作没有（通用数据仍按
+   既有路径走），不给这条扩展协议引入新的 400。"
+  [payload]
+  (if (sequential? (:content payload))
+    (assoc payload :content (codec/agui-content->neutral (:content payload)))
+    payload))
 
 (defn- with-stop-reason
   "`:run/cancelled` 带上**为什么**（designs/agui-borrow.md §5）。只在真登记过取消时
@@ -561,7 +571,7 @@
        {:status :not-paused}
        (do (reset! (:awaiting entry) nil)
            (start-or-supersede! rt entry :resume
-                                {:decision decision :payload payload :tools tools
+                                {:decision decision :payload (resume-payload payload) :tools tools
                                  :parent-run-id (:parent-run-id opts)
                                  :opts (dissoc opts :tools :parent-run-id)}))))))
 

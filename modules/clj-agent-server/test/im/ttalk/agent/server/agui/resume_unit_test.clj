@@ -36,6 +36,32 @@
       (is (= ["approved" nil] (rd {:status "resolved" :payload "同意"})))
       (is (= ["rejected" {:message "no"}] (rd {:status "resolved" :payload "no"}))))))
 
+(deftest frontend-payload-test
+  (let [img [{:type "image"
+              :source {:type "data" :value "QUJD" :mimeType "image/png"}}]]
+    (testing "没有 content → 只有 :message（行为逐字不变）"
+      (is (= {:message "红"}
+             (resume/frontend-payload {:interruptId "tcB" :status "resolved"
+                                       :payload {:result "红"}} nil))))
+
+    (testing "带 content → 原样带出，交给 runtime 翻中立部件"
+      (is (= {:message "红" :content img}
+             (resume/frontend-payload {:status "resolved"
+                                       :payload {:result "红" :content img}} nil))))
+
+    (testing "content 不是数组就当没带（不给扩展协议引入新的 400）"
+      (is (= {:message "红"}
+             (resume/frontend-payload {:payload {:result "红" :content "oops"}} nil))))
+
+    (testing "resume-plan 的前端那条同样把 content 带下去"
+      (let [p (assoc-in two-pending [:pending-tools 1 :name] "pickColor")
+            entry {:interruptId "tcB" :status "resolved"
+                   :payload {:result "红" :content img}}
+            ok {:interruptId "tcA" :status "resolved" :payload {:approved true}}]
+        (is (= {:decision :reply :message "红" :content img}
+               (get-in (resume/resume-plan "t" [ok entry] p #{"refund-order"})
+                       [:decisions "tcB"])))))))
+
 (deftest resume-plan-test
   (let [plan #(resume/resume-plan "t" %1 %2 #{"refund-order"})
         ok {:interruptId "tcA" :status "resolved" :payload {:approved true}}]

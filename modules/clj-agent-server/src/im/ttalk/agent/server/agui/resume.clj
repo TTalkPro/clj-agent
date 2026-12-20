@@ -70,6 +70,17 @@
       (some? content) (str content)
       :else (:text (msg :agui-server/frontend-no-result)))))
 
+(defn frontend-payload
+  "前端工具那支的 resume 载荷 → `:reply` 决策的 payload。`result` 仍是文本结果；
+   可选的 `payload.content`（AG-UI InputContent 数组）原样交给 runtime 翻成中立部件。
+   **没有 `content` 时行为逐字不变。**"
+  [resume-entry tool-result]
+  (let [content (when (map? (:payload resume-entry))
+                  (or (:content (:payload resume-entry))
+                      (get (:payload resume-entry) "content")))]
+    (cond-> {:message (frontend-reply resume-entry tool-result)}
+      (sequential? content) (assoc :content (vec content)))))
+
 (defn- bad-resume-entry? [e]
   (not (and (map? e)
             (let [id (:interruptId e)] (or (and (string? id) (not (str/blank? id))) (number? id)))
@@ -82,7 +93,7 @@
         (:args p) (assoc :args (:args p))
         (:message p) (assoc :message (:message p))
         (:cancelled? p) (assoc :cancelled? true)))
-    {:decision :reply :message (frontend-reply entry nil)}))
+    (assoc (frontend-payload entry nil) :decision :reply)))
 
 (defn- sep [] (:text (msg :agui-stock/list-separator)))
 
@@ -139,9 +150,14 @@
         input-transform (:input-transform entry)
         {:keys [conversation-id message agui-tools context parent-run-id state chat-options]}
         (cond-> (codec/parse-run-input body) input-transform (input-transform body))
+        real-frontend-tools (remove #(contains? server-tool-names (str (:name %))) agui-tools)
         ;; `:chat-options` 只能由宿主的 `:input-transform` 给（如按 forwardedProps 切思考档），
         ;; ⛔ 不从客户端载荷直取——新 run 与续跑都带，进每一轮 chat 选项
-        ctx-opts (cond-> nil
+        ;; **续跑也带前端工具**（feedback 2026-12-17 resume-drops-frontend-tools）：答复之后模型照样可能要调
+        ;; 前端工具（「检查 → 改 → 再检查」的第二轮）。不带的话续跑那一轮里工具列表只剩服务端工具，
+        ;; 而且 runtime 靠这份列表把挂起分成「等前端执行」与「等审批」两类（`fe-names`）——少了它，
+        ;; 再一次的前端工具调用会被报成审批。
+        ctx-opts (cond-> {:tools (mapv agui-tools/frontend-tool real-frontend-tools)}
                    (codec/context->prompt context) (assoc :extra-system-prompts [(codec/context->prompt context)])
                    parent-run-id (assoc :parent-run-id parent-run-id)
                    (map? chat-options) (assoc :chat-options chat-options))
@@ -150,7 +166,6 @@
         plan (resume-plan conversation-id (:resume body) pending server-tool-names)
         resume-entry (:single plan)
         tool-result (when pending (->> (:messages body) (filter #(= "tool" (:role %))) last))
-        real-frontend-tools (remove #(contains? server-tool-names (str (:name %))) agui-tools)
         frontend-names (into #{} (map #(str (:name %))) real-frontend-tools)
         stale-frontend-pause? (and pending (nil? tool-result) (nil? resume-entry) (contains? frontend-names pending-name))]
     (cond
@@ -164,7 +179,7 @@
         (rt/resume-run! runtime conversation-id decision payload ctx-opts))
 
       resume-entry
-      (rt/resume-run! runtime conversation-id "reply" {:message (frontend-reply resume-entry tool-result)} ctx-opts)
+      (rt/resume-run! runtime conversation-id "reply" (frontend-payload resume-entry tool-result) ctx-opts)
 
       (and pending tool-result (contains? server-tool-names pending-name))
       (rt/resume-run! runtime conversation-id (decision-of (:content tool-result)) nil ctx-opts)
@@ -174,6 +189,5 @@
 
       :else
       (rt/start-run! runtime conversation-id (or message "")
-                     (merge ctx-opts {:tools (mapv agui-tools/frontend-tool real-frontend-tools)
-                                      :discard-pause? stale-frontend-pause?
+                     (merge ctx-opts {:discard-pause? stale-frontend-pause?
                                       :state state})))))

@@ -3,6 +3,7 @@
   (:require [clojure.test :refer [deftest testing is]]
             [cheshire.core :as json]
             [im.ttalk.agent.model.message :as msg]
+            [im.ttalk.agent.model.content :as content]
             [im.ttalk.agent.provider.wire.openai :as oai]
             [im.ttalk.agent.provider.wire.anthropic :as ant]))
 
@@ -118,3 +119,85 @@
     (let [n (msg/normalize {:role "tool" :tool_call_id "c1" :content "r"})]
       (is (= "c1" (:tool-call-id n)))
       (is (not (contains? n :tool_call_id))))))
+
+;;; ============================================================
+;;; 工具结果带图（designs/agui-rich-tool-results.md §四）
+;;; ============================================================
+
+(deftest openai-tool-result-with-image-test
+  (let [img (content/image-part "data:image/png;base64,QUJD")
+        conv [(msg/user "看图")
+              (msg/assistant-tool-calls [(msg/tool-call "c1" "inspect_drawing" {})])
+              (msg/tool-result "c1" "inspect_drawing"
+                               [(content/text-part "### Findings") img])
+              (msg/assistant "左边是红的")]
+        {:keys [messages]} (oai/neutral->wire conv)]
+    (testing "tool 消息只带文本（Chat Completions 的 tool 消息只收文本）"
+      (is (= {:role "tool" :tool_call_id "c1" :content "### Findings"} (nth messages 2))))
+    (testing "合成 user 消息紧跟这组 tool 消息之后、下一条 assistant 之前"
+      (let [u (nth messages 3)]
+        (is (= "user" (:role u)))
+        (is (= [{:type "text" :text "Attached by tool inspect_drawing (c1):"}
+                {:type "image_url" :image_url {:url "data:image/png;base64,QUJD"}}]
+               (:content u))))
+      (is (= "assistant" (:role (nth messages 4)))))))
+
+(deftest openai-synthetic-user-after-whole-tool-group-test
+  (let [img1 (content/image-part "data:image/png;base64,QUJD")
+        img2 (content/image-part "data:image/png;base64,REVG")
+        conv [(msg/assistant-tool-calls [(msg/tool-call "c1" "a" {})
+                                         (msg/tool-call "c2" "b" {})])
+              (msg/tool-result "c1" "a" [(content/text-part "r1") img1])
+              (msg/tool-result "c2" "b" [(content/text-part "r2") img2])
+              (msg/assistant "done")
+              (msg/assistant-tool-calls [(msg/tool-call "c3" "c" {})])
+              (msg/tool-result "c3" "c" [(content/text-part "r3") img1])
+              (msg/assistant "done 2")]
+        {:keys [messages]} (oai/neutral->wire conv)]
+    (testing "多工具并行：合成消息在整组 tool 之后只出现一次，不插在 tool 中间"
+      (is (= ["assistant" "tool" "tool" "user" "assistant"]
+             (mapv :role (subvec messages 0 5))))
+      (let [u (nth messages 3)]
+        (is (= [{:type "text" :text "Attached by tool a (c1):"}
+                {:type "image_url" :image_url {:url "data:image/png;base64,QUJD"}}
+                {:type "text" :text "Attached by tool b (c2):"}
+                {:type "image_url" :image_url {:url "data:image/png;base64,REVG"}}]
+               (:content u)))))
+    (testing "下一组 tool 消息各补各的，互不合并"
+      (is (= ["assistant" "tool" "user" "assistant"]
+             (mapv :role (subvec messages 5 9)))))))
+
+(deftest openai-text-only-tool-result-unchanged-test
+  (let [conv [(msg/assistant-tool-calls [(msg/tool-call "c1" "f" {})])
+              (msg/tool-result "c1" "f" "纯文本")
+              (msg/assistant "ok")]
+        {:keys [messages]} (oai/neutral->wire conv)]
+    (is (= ["assistant" "tool" "assistant"] (mapv :role messages)))
+    (is (= {:role "tool" :tool_call_id "c1" :content "纯文本"} (nth messages 1)))))
+
+(deftest anthropic-tool-result-with-image-test
+  (let [img (content/image-part "data:image/png;base64,QUJD")
+        {:keys [messages]}
+        (ant/neutral->wire
+         [(msg/assistant-tool-calls [(msg/tool-call "c1" "inspect_drawing" {})])
+          (msg/tool-result "c1" "inspect_drawing"
+                           [(content/text-part "### Findings") img])])]
+    (testing "tool_result.content 走 content->wire：text + image(base64 source)"
+      (is (= [{:type "tool_result"
+               :tool_use_id "c1"
+               :content [{:type "text" :text "### Findings"}
+                         {:type "image"
+                          :source {:type "base64" :media_type "image/png" :data "QUJD"}}]}]
+             (:content (nth messages 1))))))
+
+  (testing "纯文本工具结果仍是字符串 content（既有形态不变）"
+    (let [{:keys [messages]}
+          (ant/neutral->wire [(msg/tool-result "c1" "f" "纯文本")])]
+      (is (= [{:type "tool_result" :tool_use_id "c1" :content "纯文本"}]
+             (:content (first messages))))))
+
+  (testing "音视频部件不静默丢：抛 :validation-error"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"不支持"
+                          (ant/neutral->wire
+                           [(msg/tool-result "c1" "f"
+                                             [(content/audio-part "QUJD" {:media-type "audio/wav"})])])))))

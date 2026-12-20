@@ -126,7 +126,9 @@
                :zhipu (zhipu/create-provider {:api-key auth-token})
                (minimax/create-provider {:api-key auth-token}))
    :model model
-   :max-tokens 1024
+   ;; 推理型模型（如 glm-5.3-flash）的思考也吃这份预算：1024 会被推理吃满、正文 0，
+   ;; RUN_FINISHED 空收尾（feedbacks/2026-12-17-resume-drops-frontend-tools.md 附带观察）
+   :max-tokens 8192
    :tools [#'get-weather #'wipe-database]
    ;; 跨 run 共享：历史归 ChatMemory，暂停快照归 PauseStore
    :memory (memory/in-memory-store)
