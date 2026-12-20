@@ -2,6 +2,15 @@
 
 本项目版本号取自仓库根 `VERSION` 文件（各模块同步；1.1.0 起，此前为 `x.y.<git-count>`）。本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织。
 
+## [1.3.0] - 2026-12-20
+
+### ✨ 新增
+
+- **LLM HTTP 请求缺省带 clj-agent User-Agent**：此前 provider 发出的请求用的是 JDK HttpClient 的缺省 UA，
+  服务端侧看不到「这是 clj-agent 发出来的」。现在 provider 的默认请求头加上 `"User-Agent" "clj-agent"`
+  （非流式与 SSE 流式两条路径统一合并 `http-client/*default-headers*`），调用方仍可用同名 header 覆盖。
+  判据 `provider/http` 的 `stream-default-user-agent-test`（流式路径此前漏合并 default-headers）。
+
 ## [1.2.1] - 2026-12-17
 
 ### 🐛 修复
