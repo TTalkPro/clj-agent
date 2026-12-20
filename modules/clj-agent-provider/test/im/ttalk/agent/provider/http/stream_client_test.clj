@@ -29,6 +29,7 @@
           (reset! captured
                   {:content-type (.getFirst (.getRequestHeaders exchange) "Content-Type")
                    :authorization (.getFirst (.getRequestHeaders exchange) "Authorization")
+                   :user-agent (.getFirst (.getRequestHeaders exchange) "User-Agent")
                    :body (slurp (.getRequestBody exchange))})
           (handler-fn exchange))))
     (.start server)
@@ -98,6 +99,7 @@
             ;; 客户端默认补了 Content-Type，且 Authorization 透传
             (is (= "application/json" (:content-type @captured)))
             (is (= "Bearer secret" (:authorization @captured)))
+            (is (= "clj-agent" (:user-agent @captured)))
             (is (= {:hello "world"} (json/parse-string (:body @captured) true)))))
         (finally (.stop server 0))))))
 
@@ -144,6 +146,25 @@
           @future
           (deref done 5000 :timeout)
           (is (= "application/xml" (:content-type @captured))))
+        (finally (.stop server 0))))))
+
+(deftest stream-default-user-agent-test
+  (testing "流式请求缺省带自己的 User-Agent，调用方可覆盖"
+    (let [{:keys [server port captured]}
+          (start-server (fn [ex] (write-sse-chunks! ex ["data: [DONE]"] 0)))
+          done (promise)]
+      (try
+        (let [{:keys [future]}
+              (sc/post-stream-async (str "http://127.0.0.1:" port "/x")
+                {:headers {"User-Agent" "custom-agent/9"}
+                 :body {:a 1}
+                 :parse-fn parse-data :process-fn accumulate :initial-state {}
+                 :on-token (fn [_])
+                 :on-complete (fn [_] (deliver done :ok))
+                 :on-error (fn [e] (deliver done [:err e]))})]
+          @future
+          (deref done 5000 :timeout)
+          (is (= "custom-agent/9" (:user-agent @captured))))
         (finally (.stop server 0))))))
 
 ;;; ============================================================

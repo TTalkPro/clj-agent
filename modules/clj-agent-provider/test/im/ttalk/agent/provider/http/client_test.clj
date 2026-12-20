@@ -97,7 +97,8 @@
   (testing "默认请求头"
     (is (map? http/*default-headers*))
     (is (contains? http/*default-headers* "Accept"))
-    (is (contains? http/*default-headers* "Content-Type"))))
+    (is (contains? http/*default-headers* "Content-Type"))
+    (is (= "clj-agent" (get http/*default-headers* "User-Agent")))))
 
 ;; ============================================================
 ;; 集成测试（本地服务，不联网）

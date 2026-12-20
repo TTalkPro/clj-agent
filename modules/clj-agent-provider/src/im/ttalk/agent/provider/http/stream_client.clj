@@ -163,7 +163,7 @@
                          :url url
                          ;; Content-Type: application/json 由 http/build-request 在调用方没给时补上
                          ;; （缺了它 MiniMax 解析不到 body 报"缺 messages"）
-                         :headers headers
+                         :headers (merge http-client/*default-headers* headers)
                          :body (if (string? body) body (json/generate-string body))
                          :timeout-ms (or timeout 300000)
                          :first-byte-ms first-byte-ms

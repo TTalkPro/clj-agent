@@ -65,7 +65,9 @@
 (def ^:dynamic *default-headers*
   "默认请求头"
   {"Accept" "application/json"
-   "Content-Type" "application/json"})
+   "Content-Type" "application/json"
+   ;; 不再让服务端只看到 JDK HttpClient 的缺省 UA；调用方可用同名 header 覆盖。
+   "User-Agent" "clj-agent"})
 
 ;; ============================================================
 ;; URL 工具函数
