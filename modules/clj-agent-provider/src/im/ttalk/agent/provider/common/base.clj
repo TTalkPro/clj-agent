@@ -235,6 +235,15 @@
   (tool->schema [_ tool]
     (schema/tool->schema tool))
 
+  ;; 不透明回放载荷（可选协议）：响应带 reasoning_content（DeepSeek / GLM / Kimi / Qwen 等思考模式）
+  ;; ⇒ 抽成 :openai-reasoning，下一轮 wire/openai 原样带回 `reasoning_content`。
+  ;; DeepSeek 带 tools 时缺了直接 400；只在有推理原文时捕获，其余响应照旧走重建路径。
+  proto/IReplayableResponse
+  (replay-blocks [_ raw-response]
+    (let [r (get-in raw-response [:choices 0 :message :reasoning_content])]
+      (when (and (string? r) (seq r))
+        {:format :openai-reasoning :data r})))
+
   ;; 原生异步（可选协议）：wire 转换与同步分支逐字相同，只换传输那一层。
   ;; **同一个 defrecord 里协议名只能出现一次**（重复会让先前那组方法变抽象），
   ;; 故整块放最后。

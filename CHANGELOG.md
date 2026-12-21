@@ -2,6 +2,20 @@
 
 本项目版本号取自仓库根 `VERSION` 文件（各模块同步；1.1.0 起，此前为 `x.y.<git-count>`）。本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织。
 
+## [Unreleased]
+
+### 🐛 修复
+
+- **OpenAI 兼容线不回传推理内容，DeepSeek 思考模式带工具时 400**：DeepSeek 要求带 `tools` 的请求把历史里每条
+  assistant 的 `reasoning_content` 原样传回（缺了报「The reasoning_content in the thinking mode must be passed back to the API」，
+  见 https://api-docs.deepseek.com/guides/thinking_mode），而 `wire/openai` 拼 assistant 消息只带 `content` / `tool_calls`。
+  现在 OpenAI 兼容 provider（`OpenAICompatProvider`，即 `defprovider` 各家与 `openai-compat-provider`）实现
+  `IReplayableResponse`：响应有非空 `reasoning_content` ⇒ 回放载荷 `{:format :openai-reasoning :data "原文"}`；
+  `wire/openai` 遇到该载荷就在那条 assistant 上加 `reasoning_content`。宿主按 Anthropic 块落库再回放的历史
+  （`:anthropic-content`，如锦书）也认：thinking 块文本按序拼接，redacted 跳过。没有推理的响应、没有载荷的消息逐字不变。
+  ⚠ `normalize` 过滤器的 `:thinking :before-current-turn` / `:all` 会剥掉这份载荷——对 DeepSeek 带工具的会话别开。
+  判据 `provider/reasoning-replay-test`。
+
 ## [1.3.0] - 2026-12-20
 
 ### ✨ 新增

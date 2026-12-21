@@ -11,6 +11,7 @@
                        :tool_calls [{:id .. :type \"function\"
                                      :function {:name .. :arguments \"{json}\"}}]}
    - tool result:  {:role \"tool\" :tool_call_id .. :content \"...\"}
+   - assistant 带推理载荷（:blocks，见 reasoning-of）⇒ 加 `reasoning_content` 原样回传
 
    **多模态**：user 消息的 :content 为中立部件向量（见 model/content）时，
    按 media type 顶层类别翻译——image/* → image_url（内联走 data URI）、
@@ -91,16 +92,46 @@
    :function {:name name
               :arguments (json/generate-string (or args {}))}})
 
+(defn- block-field
+  "原生块的字段：宿主落库回放的块多是字符串键，provider 直出的是关键字键。"
+  [b k]
+  (when (map? b) (or (get b k) (get b (name k)))))
+
+(defn reasoning-of
+  "assistant 消息要回传的推理原文（OpenAI 兼容线的 `reasoning_content`）；没有 ⇒ nil。
+
+   来源是消息的不透明载荷 `:blocks`：
+   - `:openai-reasoning`：本线 provider 经 IReplayableResponse 抽出的原文（`:data` 是字符串）；
+   - `:anthropic-content`：宿主把历史按 Anthropic 块落库再回放的（如锦书），取 thinking 块文本按序拼接
+     （redacted_thinking 没有明文，跳过）。
+
+   为什么要回传：DeepSeek 思考模式下带 `tools` 的请求，历史里**每一条** assistant 的
+   `reasoning_content` 都必须原样带回，缺了直接 400（「The reasoning_content in the thinking mode
+   must be passed back to the API」）；GLM / Kimi 的交错思考同理。不带 tools 的请求对方会忽略它。"
+  [m]
+  (let [{:keys [format data]} (msg/blocks m)]
+    (case format
+      :openai-reasoning (when (string? data) (not-empty data))
+      :anthropic-content (when (sequential? data)
+                           (->> data
+                                (filter #(= "thinking" (block-field % :type)))
+                                (keep #(let [s (block-field % :thinking)] (when (string? s) s)))
+                                (apply str)
+                                not-empty))
+      nil)))
+
 (defn- msg->wire
   [m]
   (case (msg/role m)
     :system    {:role "system" :content (content->wire (msg/content m))}
     :user      {:role "user" :content (content->wire (msg/content m))}
-    :assistant (if (msg/has-tool-calls? m)
-                 (cond-> {:role "assistant"
-                          :content (msg/content m)            ; 可为 nil
-                          :tool_calls (mapv tool-call->wire (msg/tool-calls m))})
-                 {:role "assistant" :content (msg/content m)})
+    :assistant (let [r (reasoning-of m)]
+                 (cond-> (if (msg/has-tool-calls? m)
+                           {:role "assistant"
+                            :content (msg/content m)            ; 可为 nil
+                            :tool_calls (mapv tool-call->wire (msg/tool-calls m))}
+                           {:role "assistant" :content (msg/content m)})
+                   r (assoc :reasoning_content r)))
     :tool      (let [split (content/split-media (msg/content m))]
                  {:role "tool"
                   :tool_call_id (msg/tool-call-id m)

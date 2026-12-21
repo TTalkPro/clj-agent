@@ -35,6 +35,7 @@
     :blocks {:provider :minimax :format :anthropic-content :data [...]}}
 
    这是「必须原样带回下一轮」的**不透明载荷**（Anthropic thinking 块 + signature、
+   OpenAI 兼容线的 reasoning_content（`:openai-reasoning`，DeepSeek 带工具时必须回传）、
    Gemini thought_signature 之类）。性质与 :tool 消息的 :writes 一样——
    **中立层只搬运、不解释**；区别是 wire 层**会**消费它，但只由认得 :format 的
    那一方消费，认不出就当它不存在（降级路径见 wire/anthropic）。
