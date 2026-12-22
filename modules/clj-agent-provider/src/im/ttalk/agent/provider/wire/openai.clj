@@ -12,6 +12,7 @@
                                      :function {:name .. :arguments \"{json}\"}}]}
    - tool result:  {:role \"tool\" :tool_call_id .. :content \"...\"}
    - assistant 带推理载荷（:blocks，见 reasoning-of）⇒ 加 `reasoning_content` 原样回传
+     （`neutral->wire` 的 `{:replay-reasoning? false}` 关掉；缺省回传）
 
    **多模态**：user 消息的 :content 为中立部件向量（见 model/content）时，
    按 media type 顶层类别翻译——image/* → image_url（内联走 data URI）、
@@ -121,11 +122,11 @@
       nil)))
 
 (defn- msg->wire
-  [m]
+  [m {:keys [replay-reasoning?] :or {replay-reasoning? true}}]
   (case (msg/role m)
     :system    {:role "system" :content (content->wire (msg/content m))}
     :user      {:role "user" :content (content->wire (msg/content m))}
-    :assistant (let [r (reasoning-of m)]
+    :assistant (let [r (when replay-reasoning? (reasoning-of m))]
                  (cond-> (if (msg/has-tool-calls? m)
                            {:role "assistant"
                             :content (msg/content m)            ; 可为 nil
@@ -146,36 +147,39 @@
    合成 user 消息（wire 层专用，不进中立历史）。不能插在 tool 消息中间——
    API 要求 tool 消息紧跟 assistant 的 tool_calls。
 
+   opts：`{:replay-reasoning? false}` ⇒ assistant 不带 `reasoning_content`（缺省带，见 reasoning-of）。
+
    返回：{:messages [wire-msg ...]}
    （system 作为普通消息内联，故无独立 :system 字段）"
-  [neutral-msgs]
-  (let [pending? (fn [media] (some (comp seq :parts) media))
-        attach (fn [messages media]
-                 (if (pending? media)
-                   (conj messages
-                         {:role "user"
-                          :content (->> media
-                                         (mapcat (fn [{:keys [name call-id parts]}]
-                                                   (when (seq parts)
-                                                     (into [{:type "text"
-                                                             :text (str "Attached by tool " name " (" call-id "):")}]
-                                                           (map-indexed (fn [idx part] (part->wire part idx)) parts)))))
-                                         vec)})
-                   messages))
-        {:keys [messages media]}
-        (reduce (fn [{:keys [messages media]} m]
-                  (if (msg/tool? m)
-                    ;; tool 消息：文本进 wire，媒体先攒着，等整组结束再补
-                    {:messages (conj messages (msg->wire m))
-                     :media (conj media {:name (str (:name m))
-                                         :call-id (msg/tool-call-id m)
-                                         :parts (:media (content/split-media (msg/content m)))})}
-                    ;; 非 tool 消息：先把攒下的媒体作为合成 user 消息补上
-                    {:messages (-> messages (attach media) (conj (msg->wire m)))
-                     :media []}))
-                {:messages [] :media []}
-                (map msg/normalize neutral-msgs))]
-    {:messages (attach messages media)}))
+  ([neutral-msgs] (neutral->wire neutral-msgs {}))
+  ([neutral-msgs opts]
+   (let [pending? (fn [media] (some (comp seq :parts) media))
+         attach (fn [messages media]
+                  (if (pending? media)
+                    (conj messages
+                          {:role "user"
+                           :content (->> media
+                                          (mapcat (fn [{:keys [name call-id parts]}]
+                                                    (when (seq parts)
+                                                      (into [{:type "text"
+                                                              :text (str "Attached by tool " name " (" call-id "):")}]
+                                                            (map-indexed (fn [idx part] (part->wire part idx)) parts)))))
+                                          vec)})
+                    messages))
+         {:keys [messages media]}
+         (reduce (fn [{:keys [messages media]} m]
+                   (if (msg/tool? m)
+                     ;; tool 消息：文本进 wire，媒体先攒着，等整组结束再补
+                     {:messages (conj messages (msg->wire m opts))
+                      :media (conj media {:name (str (:name m))
+                                          :call-id (msg/tool-call-id m)
+                                          :parts (:media (content/split-media (msg/content m)))})}
+                     ;; 非 tool 消息：先把攒下的媒体作为合成 user 消息补上
+                     {:messages (-> messages (attach media) (conj (msg->wire m opts)))
+                      :media []}))
+                 {:messages [] :media []}
+                 (map msg/normalize neutral-msgs))]
+     {:messages (attach messages media)})))
 
 ;;; ============================================================
 ;;; OpenAI 响应 → 中立

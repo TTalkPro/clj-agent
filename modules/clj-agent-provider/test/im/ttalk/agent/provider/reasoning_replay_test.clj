@@ -8,8 +8,11 @@
   (:require [clojure.test :refer [deftest testing is]]
             [im.ttalk.agent.model :as proto]
             [im.ttalk.agent.model.message :as msg]
+            [im.ttalk.agent.provider.common.base :as base]
+            [im.ttalk.agent.provider.deepseek :as deepseek]
             [im.ttalk.agent.provider.openai-compat-provider :as oc]
-            [im.ttalk.agent.provider.wire.openai :as wire]))
+            [im.ttalk.agent.provider.wire.openai :as wire]
+            [im.ttalk.agent.provider.zhipu :as zhipu]))
 
 (def ^:private raw-with-reasoning
   {:id "r1" :model "deepseek-v4-pro"
@@ -58,3 +61,48 @@
     (is (not (contains? (assistant-wire (msg/with-blocks (msg/assistant "你好")
                                           {:format :anthropic-content :data [{:type "text" :text "你好"}]}))
                         :reasoning_content)))))
+
+;;; ── 回传开关 :replay-reasoning? ──
+
+(def ^:private history-with-reasoning
+  [(msg/user "北京天气?")
+   (msg/with-blocks (msg/assistant-tool-calls [(msg/tool-call "call_1" "get-weather" {:city "北京"})])
+     {:format :openai-reasoning :data "先查天气再回答"})
+   (msg/tool-result "call_1" "get-weather" "晴")])
+
+(deftest wire-replay-switch
+  (testing "opts {:replay-reasoning? false} ⇒ 不带 reasoning_content,其余逐字不变"
+    (let [on (:messages (wire/neutral->wire history-with-reasoning))
+          off (:messages (wire/neutral->wire history-with-reasoning {:replay-reasoning? false}))]
+      (is (= "先查天气再回答" (:reasoning_content (second on))))
+      (is (not (contains? (second off) :reasoning_content)))
+      (is (= (update on 1 dissoc :reasoning_content) off))))
+  (testing "显式 true 与缺省一样"
+    (is (= (wire/neutral->wire history-with-reasoning)
+           (wire/neutral->wire history-with-reasoning {:replay-reasoning? true})))))
+
+(defn- sent-messages
+  "provider 实际发出去的 wire messages(截住 base/call-api,不连网)。"
+  [p]
+  (let [seen (atom nil)]
+    (with-redefs [base/call-api (fn [_cfg _llm msgs _tools] (reset! seen msgs) {:choices []})]
+      (proto/call-llm p {:model "m"} history-with-reasoning nil))
+    @seen))
+
+(deftest provider-replay-defaults
+  (testing "通用 OpenAI 兼容 / DeepSeek:缺省回传(DeepSeek 带 tools 缺了 400)"
+    (is (true? (base/replay-reasoning? (:config (oc/create-provider {:base-url "http://localhost:1/v1" :api-key "k"})))))
+    (is (true? (base/replay-reasoning? (:config (deepseek/create-provider {:api-key "k"})))))
+    (is (= "先查天气再回答"
+           (:reasoning_content (second (sent-messages (oc/create-provider {:base-url "http://localhost:1/v1" :api-key "k"})))))))
+  (testing "智谱:缺省不回传"
+    (let [p (zhipu/create-provider {:api-key "k"})]
+      (is (false? (base/replay-reasoning? (:config p))))
+      (is (not (contains? (second (sent-messages p)) :reasoning_content)))
+      (testing "捕获照旧(载荷还挂在消息上,宿主落库 / 换家回放不受影响)"
+        (is (= {:format :openai-reasoning :data "先查天气再回答"} (proto/replay-blocks p raw-with-reasoning))))))
+  (testing "选项覆盖预设"
+    (is (true? (base/replay-reasoning? (:config (zhipu/create-provider {:api-key "k" :replay-reasoning? true})))))
+    (let [p (oc/create-provider {:base-url "http://localhost:1/v1" :api-key "k" :replay-reasoning? false})]
+      (is (false? (base/replay-reasoning? (:config p))))
+      (is (not (contains? (second (sent-messages p)) :reasoning_content))))))

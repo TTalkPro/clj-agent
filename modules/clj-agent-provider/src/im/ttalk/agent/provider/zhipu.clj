@@ -7,6 +7,8 @@
         :clear_thinking true}（GLM-4.5+ 思考系列）
       - 思维链经 message.reasoning_content 返回，已由统一响应层归一化到
         :reasoning 字段；流式推理 token 走回调 :reasoning-token
+      - 历史推理**缺省不回传**（:replay-reasoning? false，见 base/replay-reasoning?）；
+        保留式思考（clear_thinking false）时选项里给 :replay-reasoning? true
 
    2. Anthropic 兼容（create-anthropic-provider，官方推荐 coding/agent 场景，
       Claude Code 同款端点）：
@@ -49,10 +51,14 @@
 ;;; OpenAI 兼容（默认协议）
 ;;; ============================================================
 
+;; 推理不回传：GLM 缺省 clear_thinking（历史推理服务端不用），回传的 reasoning_content 却照样计入 prompt ——
+;; 实测一场 9 次工具调用的会话，会话内未命中一半以上是回传的推理（锦书 §A-38 2026-12-22）。
+;; 要保留式思考（:thinking {:clear_thinking false}）时在 create-provider 选项里给 :replay-reasoning? true。
 (base/defprovider zhipu
   :base-url "https://open.bigmodel.cn/api/paas/v4"
   :env-key "ZHIPU_API_KEY"
   :default-model "glm-4.7"
+  :replay-reasoning? false
   :require-api-key? true)
 
 ;;; ============================================================

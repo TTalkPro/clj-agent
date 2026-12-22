@@ -46,10 +46,11 @@
    - :endpoint      API 端点路径 (默认 \"/chat/completions\")
    - :timeout       请求超时 (毫秒, 默认 120000)
    - :default-model 默认模型名称
+   - :replay-reasoning? 历史 assistant 的推理原文要不要回传（`reasoning_content`）；不给 = 回传（见 `replay-reasoning?`）
 
    返回：
    配置 atom"
-  [provider-name base-url env-key & {:keys [endpoint timeout default-model strict-dialect strict-base-url]
+  [provider-name base-url env-key & {:keys [endpoint timeout default-model strict-dialect strict-base-url replay-reasoning?]
                                       :or {endpoint "/chat/completions"
                                            timeout 120000}}]
   (atom (cond-> {:provider-name provider-name
@@ -62,7 +63,24 @@
           ;; provider 认的 strict 方言（预设声明；缺省不认 ⇒ 工具不带 strict）
           strict-dialect (assoc :strict-dialect strict-dialect)
           ;; 认 strict 但 strict 只在另一个端点生效（DeepSeek：/beta）——带 strict 工具的请求改走这里
-          strict-base-url (assoc :strict-base-url strict-base-url))))
+          strict-base-url (assoc :strict-base-url strict-base-url)
+          ;; 预设声明了回不回传推理（智谱：不回传）——宿主可在 create-provider 选项里覆盖
+          (some? replay-reasoning?) (assoc :replay-reasoning? (boolean replay-reasoning?)))))
+
+(defn replay-reasoning?
+  "这个 provider 实例要不要把历史 assistant 的推理原文（`reasoning_content`）带回去。
+
+   缺省回传：DeepSeek 思考模式带 tools 时**必须**回传，缺了 400。
+   不需要回传的家（智谱 GLM：服务端缺省 clear_thinking，回传的推理照样计入 prompt）可在预设或
+   create-provider 选项里给 `:replay-reasoning? false`——每轮推理不再进下一次请求，会话内未命中与 prompt 长度都省。
+   捕获（IReplayableResponse）不受影响：载荷照旧挂在消息上，宿主落库 / 换家回放都还在。"
+  [config]
+  (get @config :replay-reasoning? true))
+
+(defn- wire-messages
+  "中立消息 → OpenAI wire messages（按这个实例的回传开关）。"
+  [config messages]
+  (:messages (wire/neutral->wire messages {:replay-reasoning? (replay-reasoning? config)})))
 
 (def ^:private strict-config-keys
   "provider 实例 config 里与 strict 相关、要并进每次调用 config 的键（调用 config 优先）。"
@@ -214,10 +232,10 @@
 
   ;; 协议以中立消息为边界：内部转 OpenAI wire 格式
   (call-llm [_ llm-config messages tools]
-    (call-api config llm-config (:messages (wire/neutral->wire messages)) tools))
+    (call-api config llm-config (wire-messages config messages) tools))
 
   (call-llm-stream [_ llm-config messages tools on-token]
-    (call-api-stream config llm-config (:messages (wire/neutral->wire messages)) tools on-token))
+    (call-api-stream config llm-config (wire-messages config messages) tools on-token))
 
   (extract-tool-calls [_ response]
     (parser/extract-tool-calls response))
@@ -238,6 +256,7 @@
   ;; 不透明回放载荷（可选协议）：响应带 reasoning_content（DeepSeek / GLM / Kimi / Qwen 等思考模式）
   ;; ⇒ 抽成 :openai-reasoning，下一轮 wire/openai 原样带回 `reasoning_content`。
   ;; DeepSeek 带 tools 时缺了直接 400；只在有推理原文时捕获，其余响应照旧走重建路径。
+  ;; 发不发由实例的 :replay-reasoning? 决定（见 replay-reasoning?）；捕获始终做。
   proto/IReplayableResponse
   (replay-blocks [_ raw-response]
     (let [r (get-in raw-response [:choices 0 :message :reasoning_content])]
@@ -249,10 +268,10 @@
   ;; 故整块放最后。
   proto/IAsyncLLMProvider
   (call-llm-async [_ llm-config messages tools]
-    (call-api-deferred config llm-config (:messages (wire/neutral->wire messages)) tools))
+    (call-api-deferred config llm-config (wire-messages config messages) tools))
 
   (call-llm-stream-async [_ llm-config messages tools on-token]
-    (call-api-stream-deferred config llm-config (:messages (wire/neutral->wire messages))
+    (call-api-stream-deferred config llm-config (wire-messages config messages)
                               tools on-token)))
 
 ;;; ============================================================
@@ -305,6 +324,7 @@
                      工具一律不带 `strict`（宿主可在 create-provider 选项里覆盖）
    - :strict-base-url strict 只在另一个基础 URL 生效时给（DeepSeek：`https://api.deepseek.com/beta`）——
                      这一次请求里有工具带 `strict: true` 才改走它，其余请求照旧
+   - :replay-reasoning? 历史推理要不要回传；不给 = 回传（智谱给 false，宿主可在 create-provider 选项里覆盖）
    - :api-key        预置 API Key（如本地 Ollama 用 \"ollama\"）
    - :require-api-key?  创建时校验 api-key 非空，缺失抛错（gemini/mistral）
    - :require-model?    创建时校验 :model 必填，缺失抛错（ollama）
@@ -317,7 +337,7 @@
 
    生成：default-config、call-<name>{,-stream,-async,-stream-async}、create-provider。"
   [provider-name & {:keys [base-url env-key endpoint timeout default-model strict-dialect strict-base-url
-                           api-key require-api-key? require-model?]
+                           replay-reasoning? api-key require-api-key? require-model?]
                     :or {endpoint "/chat/completions"
                          timeout 120000}}]
   (let [name-str (name provider-name)
@@ -339,7 +359,8 @@
                                  :timeout ~timeout
                                  :default-model ~default-model
                                  :strict-dialect ~strict-dialect
-                                 :strict-base-url ~strict-base-url)]
+                                 :strict-base-url ~strict-base-url
+                                 :replay-reasoning? ~replay-reasoning?)]
            ~@(when api-key [`(update-config! ~cfg {:api-key ~api-key})])
            ~cfg))
 

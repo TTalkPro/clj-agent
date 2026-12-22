@@ -2,6 +2,18 @@
 
 本项目版本号取自仓库根 `VERSION` 文件（各模块同步；1.1.0 起，此前为 `x.y.<git-count>`）。本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织。
 
+## [Unreleased]
+
+### ✨ 新增
+
+- **OpenAI 兼容线推理回传加开关 `:replay-reasoning?`，智谱缺省关**：1.3.1 起历史 assistant 的 `reasoning_content`
+  一律回传（DeepSeek 思考模式带工具缺了 400），但智谱 GLM 缺省 `clear_thinking`、不用历史推理，回传的推理却照样计入 prompt——
+  锦书实测一场 9 次工具调用的会话，会话内未命中一半以上是回传的推理（单轮推理 7,370 字）。现在 provider config 认
+  `:replay-reasoning?`（不给 = 回传）：`defprovider` 可声明、`create-provider` 选项可覆盖；`wire/openai` 的 `neutral->wire`
+  多一个 opts 参数 `{:replay-reasoning? false}`。智谱预设（`provider.zhipu`）声明 false；保留式思考
+  （`:thinking {:clear_thinking false}`）时选项里给 `true`。DeepSeek 与通用 `openai-compat-provider` 缺省照旧回传。
+  捕获（`IReplayableResponse`）不受开关影响，载荷照旧挂在消息上。判据 `provider/reasoning-replay-test`（新增 2 组）。
+
 ## [1.3.1] - 2026-12-21
 
 ### 🐛 修复
