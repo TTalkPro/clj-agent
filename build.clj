@@ -67,10 +67,12 @@
    {:key :http-apache
     :lib 'im.ttalk/clj-http-apache
     :dir "modules/clj-http-apache"
+    :override-libs ['im.ttalk/clj-http]
     :description "im.ttalk clj-http-apache - optional Apache HttpClient 5 async transport"}
    {:key :http-netty
     :lib 'im.ttalk/clj-http-netty
     :dir "modules/clj-http-netty"
+    :override-libs ['im.ttalk/clj-http]
     :description "im.ttalk clj-http-netty - optional Netty HTTP/1.1 transport"}
    {:key :core
     :lib 'im.ttalk/clj-agent-core

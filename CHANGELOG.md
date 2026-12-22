@@ -14,6 +14,14 @@
   （`:thinking {:clear_thinking false}`）时选项里给 `true`。DeepSeek 与通用 `openai-compat-provider` 缺省照旧回传。
   捕获（`IReplayableResponse`）不受开关影响，载荷照旧挂在消息上。判据 `provider/reasoning-replay-test`（新增 2 组）。
 
+### 🐛 修复
+
+- **clj-http-apache / clj-http-netty 的 pom 缺 clj-http 依赖**：两个 transport 模块在各自 deps.edn 里用
+  `{:local/root "../clj-http"}` 引 clj-http，而 build.clj 的模块表**没给它们声明 `:override-libs`**
+  （其余模块都声明了）——`write-pom` 无法把本地路径写成 Maven 坐标，于是生成的 pom 直接**缺这条依赖**，
+  消费方 `im.ttalk/clj-http-apache` 解析不到 `im.ttalk/clj-http`，运行期才炸 ClassNotFound。
+  现在模块表给两者补上 `:override-libs ['im.ttalk/clj-http]`，pom 里回写同版本坐标。
+
 ## [1.3.1] - 2026-12-21
 
 ### 🐛 修复
