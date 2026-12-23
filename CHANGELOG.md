@@ -2,7 +2,7 @@
 
 本项目版本号取自仓库根 `VERSION` 文件（各模块同步；1.1.0 起，此前为 `x.y.<git-count>`）。本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织。
 
-## [Unreleased]
+## [1.4.1] - 2026-12-23
 
 ### ✨ 新增
 
