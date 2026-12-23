@@ -2,6 +2,16 @@
 
 本项目版本号取自仓库根 `VERSION` 文件（各模块同步；1.1.0 起，此前为 `x.y.<git-count>`）。本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织。
 
+## [Unreleased]
+
+### ✨ 新增
+
+- **认智谱先看来源、再看主机**：1.4.0 只有智谱预设声明不回传，宿主经通用 `openai-compat-provider` 接智谱要自己给
+  `:replay-reasoning? false`。现在 `base/replay-reasoning?` 依次看：config 里显式给的（预设声明 / 选项）→ provider 名是
+  `:zhipu`（含通用 provider 选项里的 `:provider-name :zhipu`）→ `:base-url` 主机是 bigmodel.cn / z.ai（含子域）；都不是才回传。
+  ⇒ 智谱预设换成中转站 / 本机代理地址照样不回传，通用 provider 直连智谱也不回传；显式 `true` 仍能打开（保留式思考）。
+  ⚠ 行为变化：通用 `openai-compat-provider` 指向智谱地址、又没给开关的，以前回传，现在不回传。判据 `provider/reasoning-replay-test`。
+
 ## [1.4.0] - 2026-12-22
 
 ### ✨ 新增

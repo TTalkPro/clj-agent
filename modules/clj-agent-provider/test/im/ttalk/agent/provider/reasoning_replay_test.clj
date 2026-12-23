@@ -101,6 +101,20 @@
       (is (not (contains? (second (sent-messages p)) :reasoning_content)))
       (testing "捕获照旧(载荷还挂在消息上,宿主落库 / 换家回放不受影响)"
         (is (= {:format :openai-reasoning :data "先查天气再回答"} (proto/replay-blocks p raw-with-reasoning))))))
+  (testing "先看来源再看主机:智谱预设换成本机代理地址仍不回传;通用 provider 给 :provider-name :zhipu / 直连智谱主机也不回传"
+    (is (false? (base/replay-reasoning? (:config (zhipu/create-provider {:api-key "k" :base-url "http://127.0.0.1:18731/v1"})))))
+    (let [p (oc/create-provider {:base-url "http://127.0.0.1:18731/v1" :api-key "k" :provider-name :zhipu})]
+      (is (false? (base/replay-reasoning? (:config p))))
+      (is (not (contains? (second (sent-messages p)) :reasoning_content))))
+    (doseq [u ["https://open.bigmodel.cn/api/coding/paas/v4" "https://api.z.ai/api/paas/v4"]]
+      (is (false? (base/replay-reasoning? (:config (oc/create-provider {:base-url u :api-key "k"})))) u))
+    (doseq [u ["https://notbigmodel.cn/v1" "https://xyz.ai/v1" "不是地址"]]
+      (is (true? (base/replay-reasoning? (:config (oc/create-provider {:base-url u :api-key "k"})))) u))
+    (is (true? (base/replay-reasoning? (:config (oc/create-provider {:base-url "http://127.0.0.1:1/v1" :api-key "k"
+                                                                      :provider-name :deepseek}))))))
+  (testing "显式给的压过来源与主机"
+    (is (true? (base/replay-reasoning? (:config (oc/create-provider {:base-url "https://open.bigmodel.cn/api/paas/v4" :api-key "k"
+                                                                      :replay-reasoning? true}))))))
   (testing "选项覆盖预设"
     (is (true? (base/replay-reasoning? (:config (zhipu/create-provider {:api-key "k" :replay-reasoning? true})))))
     (let [p (oc/create-provider {:base-url "http://localhost:1/v1" :api-key "k" :replay-reasoning? false})]

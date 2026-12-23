@@ -67,15 +67,35 @@
           ;; 预设声明了回不回传推理（智谱：不回传）——宿主可在 create-provider 选项里覆盖
           (some? replay-reasoning?) (assoc :replay-reasoning? (boolean replay-reasoning?)))))
 
+(def ^:private no-replay-providers
+  "历史推理不回传的 provider 名（来源）：智谱。"
+  #{:zhipu})
+
+(def ^:private no-replay-hosts
+  "历史推理不回传的端点主机（本身或其子域）：智谱国内 / 国际。"
+  ["bigmodel.cn" "z.ai"])
+
+(defn- host-of ^String [url]
+  (try (or (.getHost (java.net.URI. (str url))) "") (catch Exception _ "")))
+
 (defn replay-reasoning?
   "这个 provider 实例要不要把历史 assistant 的推理原文（`reasoning_content`）带回去。
 
    缺省回传：DeepSeek 思考模式带 tools 时**必须**回传，缺了 400。
-   不需要回传的家（智谱 GLM：服务端缺省 clear_thinking，回传的推理照样计入 prompt）可在预设或
-   create-provider 选项里给 `:replay-reasoning? false`——每轮推理不再进下一次请求，会话内未命中与 prompt 长度都省。
+   不需要回传的家（智谱 GLM：服务端缺省 clear_thinking，回传的推理照样计入 prompt）不回传——
+   每轮推理不再进下一次请求，会话内未命中与 prompt 长度都省。**先看来源、再看主机**：
+   1. config 里显式给了 `:replay-reasoning?`（预设声明 / create-provider 选项）⇒ 照它；
+   2. provider 名是 `:zhipu`（智谱预设，或宿主经通用 `openai-compat-provider` 给了 `:provider-name :zhipu`）⇒ 不回传；
+   3. `:base-url` 的主机是 bigmodel.cn / z.ai（含子域）⇒ 不回传；
+   其余回传。⇒ 智谱预设把地址换成中转站 / 本机代理照样认得出；通用 provider 直连智谱地址也认得出。
    捕获（IReplayableResponse）不受影响：载荷照旧挂在消息上，宿主落库 / 换家回放都还在。"
   [config]
-  (get @config :replay-reasoning? true))
+  (let [c @config]
+    (if (contains? c :replay-reasoning?)
+      (boolean (:replay-reasoning? c))
+      (let [h (host-of (:base-url c))]
+        (not (or (contains? no-replay-providers (:provider-name c))
+                 (some #(or (= h %) (.endsWith h (str "." %))) no-replay-hosts)))))))
 
 (defn- wire-messages
   "中立消息 → OpenAI wire messages（按这个实例的回传开关）。"
